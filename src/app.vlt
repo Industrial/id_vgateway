@@ -15,6 +15,7 @@ import id_effect_axum::{ConnectionLimits, serve_listener, wait_for_shutdown}
 
 import crate::cli::{Command, Options, USAGE, Verb, parse_args}
 import crate::common::{GatewayError, lifted}
+import crate::credential::{clock_ms, described}
 import crate::proxy::{Gateway, Settings, gateway, host_of, router, secret_of}
 import crate::redact::redactor
 import crate::session::Budget
@@ -65,12 +66,12 @@ checked o =
     lines.push "fail  {e}"
     ok := false
 
-  credential = secret_of $ &o.credential_file
-  | credential.is_empty () =
-    lines.push "fail  --credential-file {o.credential_file}: missing or empty"
+  credential = described (&((std::fs::read_to_string (&o.credential_file)).unwrap_or_default ())) (clock_ms ())
+  | credential is Err e =
+    lines.push "fail  --credential-file {o.credential_file}: {e}"
     ok := false
-  | _ =
-    lines.push "ok    --credential-file {o.credential_file}: {credential.len ()} bytes"
+  | credential is Ok d =
+    lines.push "ok    --credential-file {o.credential_file}: {d}"
 
   | (secret_of (&o.token_file)).is_empty () =
     lines.push "warn  --session-token-file {o.token_file}: missing or empty (every request is refused until a session starts)"

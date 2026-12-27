@@ -40,6 +40,7 @@ voltaic!(common);
 voltaic!(cli);
 voltaic!(redact);
 voltaic!(meter);
+voltaic!(credential);
 voltaic!(session);
 voltaic!(audit);
 voltaic!(proxy);

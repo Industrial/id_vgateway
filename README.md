@@ -29,6 +29,21 @@ and `vgateway serve` on the host, listening on that address only:
 The guest never holds the Anthropic credential: it holds a bearer that is only
 good at its own slot's gateway, for one session.
 
+### The credential file
+
+`--credential-file` is either:
+
+- **a bare token**, e.g. from `claude setup-token` (one account, long-lived); or
+- **Claude Code's own login file** on the host (JSON with
+  `claudeAiOauth.accessToken` and `expiresAt`). Its access token is used while it
+  is valid. The file is read for every request, so when the operator logs in
+  again, switches accounts or the host's `claude` refreshes it, the next request
+  uses the new one. vgateway **never refreshes** the login: a refresh rotates the
+  refresh token and would log the operator's own `claude` out. Once it has
+  expired, requests get a `502` saying so (nothing is forwarded) until `claude` is
+  used on the host again. The gateway then has to run as the login's owner, with
+  read access to that file only (see the consumer's unit).
+
 Written in [Voltaic](https://github.com/Industrial/voltaic) on
 [id_effect](https://github.com/Industrial/id_effect): axum under
 `id_effect_axum` (every request a fiber; a client that goes away interrupts

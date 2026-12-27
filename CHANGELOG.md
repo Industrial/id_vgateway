@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `--credential-file` may be Claude Code's login file: its `claudeAiOauth`
+  access token is used while unexpired, re-read per request (account switches
+  and refreshes by the host's `claude` apply at once). vgateway never refreshes
+  it; an expired login is refused with a 502 that says so, nothing forwarded.
+  `check-config` says which kind of credential it found and how long a login is
+  still valid, never its value. A bare token works as before.
+
 ## 0.1.0
 
 - `vgateway serve`: the host-side LLM gateway of one agent slot. The guest's
