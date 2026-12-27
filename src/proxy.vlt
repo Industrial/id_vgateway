@@ -1,0 +1,394 @@
+-- The gateway: one fallback handler, every request a fiber (id_effect_axum's
+-- `execute`; a client that goes away interrupts it).
+--
+--   GET /vgateway/health   200 `ok`, no token needed, nothing forwarded
+--   anything else          the bearer must be the session's (401), the
+--                          session within its budget (429); then the body is
+--                          redacted and the request forwarded to the upstream
+--                          with the credential as its bearer, and the
+--                          response streamed back as it arrives
+--
+-- Every request but the health check leaves one audit line. A forwarded one
+-- writes it when its response body ends, however it ends (done, failed, or
+-- the client gone): `Pending` is dropped then, with the body's byte count and
+-- output tokens, which are charged to the session's budget at that moment.
+
+import std::sync::{Arc, Mutex}
+import std::time::{Duration, Instant}
+import axum::body::{Body, Bytes}
+import axum::extract::{Request, State}
+import axum::http::request::Parts
+import axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header}
+import axum::response::{IntoResponse, Response}
+import id_effect::{Effect, HNil, Never, Stream, fail, from_async, succeed, suspend}
+import id_effect_axum::execute
+import id_effect_axum::body::stream_body
+import id_effect_platform::error::HttpError
+import id_effect_platform::http::{HttpBody, HttpClientConfig, HttpClientService, HttpMethod, HttpRequest, ReqwestHttpClient, RetryPolicy, StreamingHttpResponse}
+import crate::audit::{Entry, Outcome, now_rfc3339, record}
+import crate::common::GatewayError
+import crate::meter::{Kind, Meter, fed, finished, kind_of, meter}
+import crate::redact::{Redactor, redacted}
+import crate::session::{Budget, Key, Ledger, admit, admitted, bearer, charge, digest, session_id}
+
+pub const HEALTH : &str = "/vgateway/health"
+
+-- The largest request body read (and redacted) before forwarding.
+pub const BODY_LIMIT : usize = 67108864
+
+-- Never forwarded, either way (RFC 9110 §7.6.1), besides the names a
+-- `Connection` header lists.
+pub const HOP_BY_HOP : [&str; 9] = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"]
+
+-- Not forwarded upstream: the guest's bearer (replaced), what the client sets
+-- for its own connection, and any key of the guest's. `accept-encoding` goes
+-- so the client asks for gzip only and decodes it, and the meter reads plain
+-- events.
+pub const REQUEST_DROPPED : [&str; 5] = ["host", "authorization", "content-length", "accept-encoding", "x-api-key"]
+
+@derive Debug Clone
+pub data Settings
+  pub slot            u32
+  pub token_file      String
+  pub credential_file String
+  pub upstream        String
+  pub audit_log       String
+  pub budget          Budget
+
+@derive Clone
+pub data Gateway
+  pub settings (Arc Settings)
+  pub ledger   Ledger
+  pub redactor (Arc Redactor)
+  pub client   HttpClientService
+
+-- The upstream's host, as the client's SSRF policy names it.
+pub host_of : &str -> Option String
+host_of upstream =
+  uri = (upstream.parse () : Result Uri axum::http::uri::InvalidUri).ok ()?
+  h = uri.host ()?
+  Some $ ((h.trim_start_matches '[').trim_end_matches ']').to_string ()
+
+-- The client for one upstream: no retries (a request is the guest's to
+-- repeat), no redirects followed (they are the guest's to follow), and the
+-- SSRF guard exempting exactly the configured upstream host, the only one
+-- vgateway ever asks. An answer may stream for up to an hour.
+pub client_for : &str -> HttpClientService
+client_for upstream =
+  hosts = (host_of upstream).into_iter ().collect () : Vec String
+  config = (((HttpClientConfig::default ()).with_connect_timeout (Duration::from_secs 15)).with_timeout (Duration::from_secs 3600)).with_retry (RetryPolicy::none ())
+  HttpClientService::new $ ReqwestHttpClient::from_config $ &config.allow_hosts hosts
+
+pub gateway : Settings -> Redactor -> Gateway
+gateway s r =
+  client = client_for $ &s.upstream
+  Gateway {
+    settings = Arc::new s,
+    ledger = crate::session::ledger (),
+    redactor = Arc::new r,
+    client,
+  }
+
+-- A file's contents, trimmed; empty when it is missing or unreadable.
+pub secret_of : &str -> String
+secret_of path = ((std::fs::read_to_string path).map (\s -> s.trim ().to_string ())).unwrap_or_default ()
+
+-- An error in the Messages API's shape.
+pub error_body : &str -> &str -> String
+error_body kind message =
+  v = serde_json::json! ({ "type": "error", "error": { "type": kind, "message": message } })
+  v.to_string ()
+
+pub refusal : StatusCode -> &str -> &str -> Response
+refusal status kind message = (status, [(header::CONTENT_TYPE, "application/json")], error_body kind message).into_response ()
+
+-- The header names a `Connection` header lists, lowercased.
+listed : &HeaderMap -> Vec String
+listed h =
+  values = (h.get_all header::CONNECTION).iter ()
+  ((values.filter_map (\v -> v.to_str ().ok ())).flat_map (\v -> (v.split ',').map (\n -> n.trim ().to_ascii_lowercase ()))).collect ()
+
+hop : &str -> &[String] -> bool
+hop name extra = HOP_BY_HOP.contains (&name) || extra.iter ().any (\n -> n == name)
+
+-- The request headers to send upstream: the guest's, less the dropped and
+-- hop-by-hop ones, and the credential as the bearer.
+pub upstream_headers : &HeaderMap -> &str -> Vec (String, String)
+upstream_headers h credential =
+  extra = listed h
+  kept = h.iter ().filter (\kv -> !(hop (kv.0.as_str ()) (&extra)) && !(REQUEST_DROPPED.contains (&kv.0.as_str ())))
+  mut out = (kept.filter_map (\kv -> kv.1.to_str ().ok ().map (\v -> (kv.0.as_str ().to_string (), v.to_string ())))).collect () : Vec (String, String)
+  out.push (("authorization".to_string (), "Bearer {credential}"))
+  out
+
+-- The response headers to send back: the upstream's, less the hop-by-hop ones.
+pub client_headers : &[(String, String)] -> Vec (HeaderName, HeaderValue)
+client_headers hs =
+  connection = (hs.iter ().filter (\kv -> kv.0.eq_ignore_ascii_case "connection")).flat_map (\kv -> (kv.1.split ',').map (\n -> n.trim ().to_ascii_lowercase ()))
+  extra = connection.collect () : Vec String
+  named = hs.iter ().filter_map (\kv -> (HeaderName::from_bytes (kv.0.as_bytes ())).ok ().zip ((HeaderValue::from_str (&kv.1)).ok ()))
+  (named.filter (\nv -> !(hop (nv.0.as_str ()) (&extra)))).collect ()
+
+pub method_of : &Method -> Option HttpMethod
+method_of m =
+  | *m == Method::GET    = Some HttpMethod::Get
+  | *m == Method::POST   = Some HttpMethod::Post
+  | *m == Method::PUT    = Some HttpMethod::Put
+  | *m == Method::DELETE = Some HttpMethod::Delete
+  | *m == Method::PATCH  = Some HttpMethod::Patch
+  | _                    = None
+
+-- What a forwarded request has done so far.
+@derive Debug
+pub data Progress
+  pub status     u16
+  pub outcome    Outcome
+  pub bytes_in   u64
+  pub redactions u64
+  pub meter      Meter
+
+-- One forwarded request, logged when it is dropped.
+pub data Pending
+  pub audit_log String
+  pub draft     Entry
+  pub started   Instant
+  pub ledger    Ledger
+  pub key       Key
+  pub progress  (Mutex Progress)
+
+progress_of : &Pending -> std::sync::MutexGuard<'_, Progress>
+progress_of p = (p.progress.lock ()).unwrap_or_else (\e -> e.into_inner ())
+
+-- The request body was read: its size and redactions.
+read_in : &Pending -> u64 -> u64 -> ()
+read_in p bytes_in n =
+  mut g = progress_of p
+  g.bytes_in := bytes_in
+  g.redactions := n
+  ()
+
+-- The upstream answered: its status, and how its body is metered.
+answered : &Pending -> u16 -> Kind -> ()
+answered p status kind =
+  mut g = progress_of p
+  g.status := status
+  g.outcome := Outcome::Forwarded
+  g.meter := meter kind
+  ()
+
+-- The request failed before an answer, and the guest gets `status`.
+failed_with : &Pending -> u16 -> ()
+failed_with p status =
+  mut g = progress_of p
+  g.status := status
+  g.outcome := Outcome::UpstreamError
+  ()
+
+instance Drop Pending
+  drop : &mut Self -> ()
+  drop it =
+    p = (it.progress.get_mut ()).unwrap_or_else (\e -> e.into_inner ())
+    tokens = finished (&mut p.meter)
+    charge (&it.ledger) (&it.key) tokens
+    entry = Entry {
+      status = p.status,
+      outcome = p.outcome,
+      upstream_ms = it.started.elapsed ().as_millis () as u64,
+      bytes_in = p.bytes_in,
+      bytes_out = p.meter.bytes,
+      output_tokens = tokens,
+      redactions = p.redactions,
+      ...it.draft.clone ()
+    }
+    record (&it.audit_log) (&entry)
+    ()
+
+-- The audit entry of a request, before it has an outcome.
+draft_of : &Gateway -> &Parts -> &str -> Entry
+draft_of gw parts expected =
+  length = (((parts.headers.get header::CONTENT_LENGTH).and_then (\v -> v.to_str ().ok ())).and_then (\v -> v.parse ().ok ())).unwrap_or 0
+  Entry {
+    ts = now_rfc3339 (),
+    slot = gw.settings.slot,
+    session = session_id expected,
+    method = parts.method.to_string (),
+    path = parts.uri.path ().to_string (),
+    status = 0,
+    upstream_ms = 0,
+    bytes_in = length,
+    bytes_out = 0,
+    output_tokens = 0,
+    redactions = 0,
+    outcome = Outcome::UpstreamError,
+  }
+
+-- A request answered here: logged, then the error.
+refused : Gateway -> Entry -> StatusCode -> Outcome -> &'static str -> String -> Effect Response Never HNil
+refused gw draft status outcome kind message =
+  entry = Entry {
+    status = status.as_u16 (),
+    outcome,
+    ...draft
+  }
+  path = gw.settings.audit_log.clone ()
+  suspend $ move \->
+    record (&path) (&entry)
+    succeed $ refusal status kind (&message)
+
+-- The body read whole; a body too large or cut off is the guest's 400.
+read_body : Body -> Effect Bytes GatewayError HNil
+read_body body = (from_async (move \-> axum::body::to_bytes body BODY_LIMIT)).map_err (\e -> GatewayError::Usage "vgateway: reading the request body: {e}")
+
+-- The next chunk of the upstream's body, metered on its way through.
+pull : Arc Pending -> HttpBody -> Effect (Option (Bytes, HttpBody)) GatewayError HNil
+pull p b =
+  step = b.next_chunk ()
+  q = p.clone ()
+  (step.map_err (move \e -> broke q e)).map (move \c -> passed p c b)
+
+broke : Arc Pending -> HttpError -> GatewayError
+broke p e =
+  (progress_of (&p)).outcome := Outcome::UpstreamError
+  eprintln! \-> "vgateway: upstream body: {e}"
+  GatewayError::Upstream "vgateway: upstream body: {e}"
+
+passed : Arc Pending -> Option (Vec u8) -> HttpBody -> Option (Bytes, HttpBody)
+passed p chunk b =
+  | chunk is Some bytes =
+    fed (&mut (progress_of (&p)).meter) (&bytes)
+    Some (Bytes::from bytes, b)
+  | _ = None
+
+-- The upstream's answer, its body streamed through as it arrives.
+streamed : Arc Pending -> StreamingHttpResponse -> Response
+streamed p resp =
+  content_type = ((resp.headers.iter ().find (\kv -> kv.0.eq_ignore_ascii_case "content-type")).map (\kv -> kv.1.clone ())).unwrap_or_default ()
+  answered (&p) resp.status (kind_of (&content_type))
+  headers = client_headers $ &resp.headers
+  q = p.clone ()
+  chunks = Stream::unfold_effect resp.body (move \b -> pull (q.clone ()) b)
+  mut out = Response::new $ stream_body chunks
+  *out.status_mut () := (StatusCode::from_u16 resp.status).unwrap_or StatusCode::BAD_GATEWAY
+  out.headers_mut ().extend headers
+  out
+
+-- Forward: redact, swap the bearer, send, stream back.
+sent : Gateway -> Parts -> Bytes -> Arc Pending -> Effect Response GatewayError HNil
+sent gw parts bytes p =
+  (body, n) = redacted (&gw.redactor) (&bytes)
+  read_in (&p) (bytes.len () as u64) (n as u64)
+  credential = secret_of $ &gw.settings.credential_file
+  target = ((parts.uri.path_and_query ()).map (\pq -> pq.as_str ().to_string ())).unwrap_or ("/".to_string ())
+  | credential.is_empty () =
+    fail $ GatewayError::Config ("vgateway: no upstream credential".to_string ())
+  | method_of (&parts.method) is Some method =
+    payload =
+      | body.is_empty () = None
+      | _                = Some body
+    req = HttpRequest {
+      method,
+      url = "{gw.settings.upstream}{target}",
+      headers = upstream_headers (&parts.headers) (&credential),
+      body = payload,
+      timeout = None,
+      max_body_bytes = Some usize::MAX,
+    }
+    ((gw.client.0.execute_stream req).map_err (\e -> GatewayError::Upstream "vgateway: upstream: {e}")).map (move \resp -> streamed p resp)
+  | _ =
+    fail $ GatewayError::Usage "vgateway: method {parts.method} is not forwarded"
+
+-- A forwarded request that failed before its response: logged on drop, and
+-- the guest gets the error in the API's shape.
+failure : Arc Pending -> GatewayError -> Effect Response Never HNil
+failure p e =
+  (status, kind) =
+    | e is GatewayError::Usage _ = (StatusCode::BAD_REQUEST, "invalid_request_error")
+    | _                          = (StatusCode::BAD_GATEWAY, "api_error")
+  failed_with (&p) (status.as_u16 ())
+  eprintln! \-> "{e}"
+  succeed $ refusal status kind (&e.to_string ())
+
+forwarded : Gateway -> Parts -> Body -> Entry -> Key -> Effect Response Never HNil
+forwarded gw parts body draft key =
+  p = Arc::new $ Pending {
+    audit_log = gw.settings.audit_log.clone (),
+    draft,
+    started = Instant::now (),
+    ledger = gw.ledger.clone (),
+    key,
+    progress = Mutex::new $ Progress {
+      status = 502,
+      outcome = Outcome::UpstreamError,
+      bytes_in = 0,
+      redactions = 0,
+      meter = meter Kind::Other,
+    },
+  }
+  q = p.clone ()
+  ((read_body body).flat_map (move \bytes -> sent gw parts bytes p)).catch (move \e -> failure q e)
+
+-- A request with the session token in hand: refused, or forwarded.
+gated : Gateway -> Parts -> Body -> String -> Effect Response Never HNil
+gated gw parts body expected =
+  draft = draft_of (&gw) (&parts) (&expected)
+  presented = (((parts.headers.get header::AUTHORIZATION).and_then (\v -> v.to_str ().ok ())).and_then (\v -> bearer v)).unwrap_or_default ()
+  | !(admitted (&expected) (&presented)) =
+    refused gw draft StatusCode::UNAUTHORIZED Outcome::Unauthorized "authentication_error" ("vgateway: invalid session token".to_string ())
+  | _ =
+    key = digest $ &expected
+    budget = gw.settings.budget
+    | admit (&gw.ledger) (&key) budget is Err why =
+      refused gw draft StatusCode::TOO_MANY_REQUESTS Outcome::OverBudget "rate_limit_error" "vgateway: session budget exhausted ({why})"
+    | _ =
+      forwarded gw parts body draft key
+
+-- What a request is answered with.
+pub answer : Gateway -> Parts -> Body -> Effect Response Never HNil
+answer gw parts body =
+  | parts.method == Method::GET && parts.uri.path () == HEALTH =
+    succeed $ (StatusCode::OK, "ok").into_response ()
+  | _ =
+    file = gw.settings.token_file.clone ()
+    (suspend $ move \-> succeed $ secret_of (&file)).flat_map (move \expected -> gated gw parts body expected)
+
+handle : State Gateway -> Request -> impl std::future::Future<Output = Response> + Send
+handle st req =
+  (parts, body) = req.into_parts ()
+  execute st (move \env -> (answer (env.clone ()) parts body).any_env ())
+
+-- The app: every path through `handle`.
+pub router : Gateway -> axum::Router
+router gw = ((axum::Router::new ()).fallback handle).with_state gw
+
+test "the bearer is swapped, and hop-by-hop, host and the guest's own key are not forwarded"
+  mut h = HeaderMap::new ()
+  h.insert (header::AUTHORIZATION) (HeaderValue::from_static "Bearer guest-token")
+  h.insert (header::HOST) (HeaderValue::from_static "10.233.2.1:3129")
+  h.insert (header::CONNECTION) (HeaderValue::from_static "keep-alive, x-trace")
+  h.insert (HeaderName::from_static "x-trace") (HeaderValue::from_static "1")
+  h.insert (HeaderName::from_static "x-api-key") (HeaderValue::from_static "guest-key")
+  h.insert (HeaderName::from_static "anthropic-beta") (HeaderValue::from_static "oauth-2025-04-20")
+  h.insert (HeaderName::from_static "anthropic-version") (HeaderValue::from_static "2023-06-01")
+  h.insert (header::ACCEPT_ENCODING) (HeaderValue::from_static "gzip, br")
+  got = upstream_headers (&h) "host-credential"
+  names = (got.iter ().map (\kv -> kv.0.clone ())).collect () : Vec String
+  assert_eq! \-> names \-> ["anthropic-beta", "anthropic-version", "authorization"].to_vec ()
+  assert_eq! \-> got[2].1 \-> "Bearer host-credential"
+  assert! \-> !(got.iter ().any (\kv -> kv.1.contains "guest"))
+
+test "response headers keep everything but hop-by-hop ones"
+  hs = [("content-type".to_string (), "text/event-stream".to_string ()), ("transfer-encoding".to_string (), "chunked".to_string ()), ("Connection".to_string (), "x-a".to_string ()), ("x-a".to_string (), "1".to_string ()), ("request-id".to_string (), "req_1".to_string ())].to_vec ()
+  got = client_headers $ &hs
+  names = (got.iter ().map (\nv -> nv.0.as_str ().to_string ())).collect () : Vec String
+  assert_eq! \-> names \-> ["content-type", "request-id"].to_vec ()
+
+test "errors are in the Messages API's shape"
+  v = (serde_json::from_str (&error_body "authentication_error" "no") : Result serde_json::Value serde_json::Error).expect "json"
+  assert_eq! \-> v["type"] \-> "error"
+  assert_eq! \-> v["error"]["type"] \-> "authentication_error"
+  assert_eq! \-> v["error"]["message"] \-> "no"
+
+test "the upstream host is what the SSRF guard exempts"
+  assert_eq! \-> host_of "https://api.anthropic.com" \-> Some ("api.anthropic.com".to_string ())
+  assert_eq! \-> host_of "http://127.0.0.1:8080" \-> Some ("127.0.0.1".to_string ())
+  assert_eq! \-> host_of "http://[::1]:8080" \-> Some ("::1".to_string ())

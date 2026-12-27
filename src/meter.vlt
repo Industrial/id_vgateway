@@ -1,0 +1,207 @@
+-- The output tokens of one response, read off its body chunk by chunk as it
+-- streams through, never holding it back.
+--
+--   text/event-stream   the `data:` lines of `message_delta` events; their
+--                       `usage.output_tokens` is cumulative for the message,
+--                       so the response counts the largest one seen
+--   application/json    `usage.output_tokens` of the whole body, from a copy
+--                       kept beside the stream (up to BODY_CAP)
+--   anything else       0
+--
+-- Only the line being read is kept for a stream (up to LINE_CAP; a longer line
+-- is skipped, and no `message_delta` is that long).
+
+import serde_json::Value
+
+pub const LINE_CAP : usize = 1048576
+
+pub const BODY_CAP : usize = 16777216
+
+@derive Debug Clone Copy PartialEq Eq
+pub data Kind
+  = Sse
+  | Json
+  | Other
+
+-- How a response body is metered, from its content type.
+pub kind_of : &str -> Kind
+kind_of content_type =
+  t = content_type.to_ascii_lowercase ()
+  | t.contains "text/event-stream" = Kind::Sse
+  | t.contains "json"              = Kind::Json
+  | _                              = Kind::Other
+
+@derive Debug Clone
+pub data Meter
+  pub kind   Kind
+  pub line   (Vec u8)
+  pub skip   bool
+  pub body   (Vec u8)
+  pub over   bool
+  pub tokens u64
+  pub bytes  u64
+
+pub meter : Kind -> Meter
+meter kind = Meter {
+  kind,
+  line = Vec::new (),
+  skip = false,
+  body = Vec::new (),
+  over = false,
+  tokens = 0,
+  bytes = 0,
+}
+
+-- `usage.output_tokens` of a JSON document, if it has one.
+pub output_tokens : &Value -> Option u64
+output_tokens v = (v.pointer "/usage/output_tokens").and_then (\n -> n.as_u64 ())
+
+-- The output tokens a `data:` payload reports, when it is a `message_delta`.
+delta_tokens : &str -> Option u64
+delta_tokens payload =
+  v = (serde_json::from_str payload : Result Value serde_json::Error).ok ()?
+  | (v.get "type").and_then (\t -> t.as_str ()) == Some "message_delta" = output_tokens (&v)
+  | _                                                                   = None
+
+-- More of the current line.
+appended : &mut Meter -> &[u8] -> ()
+appended m bytes =
+  | m.line.len () + bytes.len () > LINE_CAP =
+    m.skip := true
+    m.line.clear ()
+  | !m.skip =
+    m.line.extend_from_slice bytes
+  ()
+
+-- The current line is complete: read it, then start the next.
+ended : &mut Meter -> ()
+ended m =
+  seen =
+    | m.skip =
+      None
+    | _ =
+      text = String::from_utf8_lossy (&m.line)
+      line = text.trim_end_matches '\r'
+      | line.starts_with "data:" = delta_tokens $ (line.split_at 5).1.trim ()
+      | _                        = None
+  | seen is Some n && n > m.tokens =
+    m.tokens := n
+  m.line.clear ()
+  m.skip := false
+  ()
+
+lines : &mut Meter -> &[u8] -> ()
+lines m chunk =
+  mut rest = chunk
+  loop
+    Some i = rest.iter ().position (\b -> *b == b'\n') else break
+    (head, tail) = rest.split_at i
+    appended m head
+    ended m
+    rest := (tail.split_at 1).1
+  appended m rest
+  ()
+
+kept : &mut Meter -> &[u8] -> ()
+kept m chunk =
+  | m.body.len () + chunk.len () > BODY_CAP =
+    m.over := true
+    m.body.clear ()
+  | !m.over =
+    m.body.extend_from_slice chunk
+  ()
+
+-- One more chunk of the body.
+pub fed : &mut Meter -> &[u8] -> ()
+fed m chunk =
+  m.bytes += chunk.len () as u64
+  | m.kind == Kind::Sse  =
+    lines m chunk
+  | m.kind == Kind::Json =
+    kept m chunk
+  ()
+
+-- The body ended: its output tokens.
+pub finished : &mut Meter -> u64
+finished m =
+  | m.kind == Kind::Sse =
+    | !m.line.is_empty () =
+      ended m
+    m.tokens
+  | m.kind == Kind::Json && !m.over =
+    parsed = (serde_json::from_slice (&m.body) : Result Value serde_json::Error).ok ()
+    (parsed.and_then (\v -> output_tokens (&v))).unwrap_or 0
+  | _ = 0
+
+-- A streamed message, as the Messages API sends it (the first event with CRLF).
+@cfg test
+pub sse_sample : String
+sse_sample = [
+  "event: message_start\r\n",
+  r#"data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-x","usage":{"input_tokens":25,"output_tokens":1}}}"#,
+  "\r\n\r\nevent: content_block_start\n",
+  r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+  "\n\nevent: ping\n",
+  r#"data: {"type": "ping"}"#,
+  "\n\nevent: content_block_delta\n",
+  r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#,
+  "\n\nevent: content_block_stop\n",
+  r#"data: {"type":"content_block_stop","index":0}"#,
+  "\n\nevent: message_delta\n",
+  r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":42}}"#,
+  "\n\nevent: message_stop\n",
+  r#"data: {"type":"message_stop"}"#,
+  "\n\n",
+].concat ()
+
+@cfg test
+metered : Kind -> Vec (&[u8]) -> (u64, u64)
+metered kind chunks =
+  mut m = meter kind
+  mut it = chunks.iter ()
+  loop
+    Some c = it.next () else break
+    fed (&mut m) c
+  t = finished (&mut m)
+  (t, m.bytes)
+
+test "a stream's output tokens come from its message_delta, split at any byte"
+  sample = sse_sample ()
+  all = sample.as_bytes ()
+  mut i = 0
+  loop
+    | i > all.len () =
+      break
+    (a, b) = all.split_at i
+    assert_eq! \-> metered Kind::Sse ([a, b].to_vec ()) \-> (42, all.len () as u64)
+    i += 1
+  bytes = (all.chunks 1).collect () : Vec (&[u8])
+  assert_eq! \-> metered Kind::Sse bytes \-> (42, all.len () as u64)
+  sevens = (all.chunks 7).collect () : Vec (&[u8])
+  assert_eq! \-> metered Kind::Sse sevens \-> (42, all.len () as u64)
+
+test "the largest cumulative count of a stream, and a last line without a newline"
+  two = [r#"data: {"type":"message_delta","usage":{"output_tokens":5}}"#, "\n\n", r#"data: {"type":"message_delta","usage":{"output_tokens":9}}"#].concat ()
+  assert_eq! \-> (metered Kind::Sse ([two.as_bytes ()].to_vec ())).0 \-> 9
+  start_only = [r#"data: {"type":"message_start","message":{"usage":{"output_tokens":3}}}"#, "\n\n"].concat ()
+  assert_eq! \-> (metered Kind::Sse ([start_only.as_bytes ()].to_vec ())).0 \-> 0
+
+test "a JSON body's usage, split anywhere; other bodies count nothing"
+  body = r#"{"id":"msg_1","type":"message","usage":{"input_tokens":3,"output_tokens":17}}"#
+  (a, b) = body.as_bytes ().split_at 20
+  assert_eq! \-> metered Kind::Json ([a, b].to_vec ()) \-> (17, body.len () as u64)
+  counted = r#"{"input_tokens":3}"#
+  assert_eq! \-> (metered Kind::Json ([counted.as_bytes ()].to_vec ())).0 \-> 0
+  assert_eq! \-> (metered Kind::Other ([body.as_bytes ()].to_vec ())).0 \-> 0
+  assert_eq! \-> kind_of "text/event-stream; charset=utf-8" \-> Kind::Sse
+  assert_eq! \-> kind_of "application/json" \-> Kind::Json
+  assert_eq! \-> kind_of "text/plain" \-> Kind::Other
+
+test "an overlong line is skipped, and the next one still counts"
+  mut m = meter Kind::Sse
+  long = (std::iter::repeat_n (b'x') (LINE_CAP + 10)).collect () : Vec u8
+  fed (&mut m) (&long)
+  next = ["\n", r#"data: {"type":"message_delta","usage":{"output_tokens":4}}"#, "\n"].concat ()
+  fed (&mut m) (next.as_bytes ())
+  assert_eq! \-> finished (&mut m) \-> 4
+  assert! \-> m.line.capacity () < LINE_CAP

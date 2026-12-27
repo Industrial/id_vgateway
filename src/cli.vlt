@@ -1,0 +1,126 @@
+-- The command line.
+--
+--   vgateway serve --listen ADDR:PORT --slot N --session-token-file FILE
+--                  --credential-file FILE --upstream URL --audit-log FILE
+--                  [--budget-requests N] [--budget-output-tokens N]
+--   vgateway check-config (the same options)
+--
+-- The consumer's unit passes every option; only the two budgets have defaults.
+
+pub const USAGE : &str = "usage: vgateway (serve|check-config) --listen ADDR:PORT --slot N --session-token-file FILE --credential-file FILE --upstream URL --audit-log FILE [--budget-requests N] [--budget-output-tokens N]\n  serve         forward slot N's model traffic to URL, the bearer swapped for the credential\n  check-config  check the options and files, then exit\n  budgets       per session (one value of the token file); 0 is no limit; defaults 2000 requests, 2000000 output tokens"
+
+@derive Debug Clone PartialEq Eq
+pub data Verb
+  = Serve
+  | Check
+
+@derive Debug Clone PartialEq Eq
+pub data Command
+  = Help
+  | Run Verb (Box Options)
+
+@derive Debug Clone PartialEq Eq
+pub data Options
+  pub listen             String
+  pub slot               u32
+  pub token_file         String
+  pub credential_file    String
+  pub upstream           String
+  pub audit_log          String
+  pub budget_requests    u64
+  pub budget_output      u64
+
+pub defaults : Options
+defaults = Options {
+  listen = String::new (),
+  slot = 0,
+  token_file = String::new (),
+  credential_file = String::new (),
+  upstream = String::new (),
+  audit_log = String::new (),
+  budget_requests = 2000,
+  budget_output = 2000000,
+}
+
+value : Option (&String) -> &str -> Result String String
+value v flag =
+  | v is Some s = Ok $ s.clone ()
+  | v is None   = Err "{flag} needs a value"
+
+number : Option (&String) -> &str -> Result u64 String
+number v flag =
+  n = (value v flag)?
+  n.parse ().map_err (\_ -> "{flag}: {n} is not a number")
+
+-- The required options that are missing, by flag.
+missing : &Options -> Vec String
+missing o =
+  checks = [("--listen", o.listen.is_empty ()), ("--slot", o.slot == 0), ("--session-token-file", o.token_file.is_empty ()), ("--credential-file", o.credential_file.is_empty ()), ("--upstream", o.upstream.is_empty ()), ("--audit-log", o.audit_log.is_empty ())]
+  ((checks.iter ().filter (\c -> c.1)).map (\c -> c.0.to_string ())).collect ()
+
+-- The parsed command line (argv without the program name).
+pub parse_args : &[String] -> Result Command String
+parse_args args =
+  mut o    = defaults ()
+  mut verb = None
+  mut it   = args.iter ()
+  loop
+    Some a = it.next () else break
+    | a.as_str () is "-h"                     =
+      return Ok Command::Help
+    | a.as_str () is "--help"                 =
+      return Ok Command::Help
+    | a.as_str () is "serve"                  = verb := Some Verb::Serve
+    | a.as_str () is "check-config"           = verb := Some Verb::Check
+    | a.as_str () is "--listen"               = o.listen := (value (it.next ()) "--listen")?
+    | a.as_str () is "--slot"                 =
+      n = (value (it.next ()) "--slot")?
+      o.slot := (n.parse ().map_err (\_ -> "--slot: {n} is not a number"))?
+    | a.as_str () is "--session-token-file"   = o.token_file := (value (it.next ()) "--session-token-file")?
+    | a.as_str () is "--credential-file"      = o.credential_file := (value (it.next ()) "--credential-file")?
+    | a.as_str () is "--upstream"             = o.upstream := (value (it.next ()) "--upstream")?
+    | a.as_str () is "--audit-log"            = o.audit_log := (value (it.next ()) "--audit-log")?
+    | a.as_str () is "--budget-requests"      = o.budget_requests := (number (it.next ()) "--budget-requests")?
+    | a.as_str () is "--budget-output-tokens" = o.budget_output := (number (it.next ()) "--budget-output-tokens")?
+    | a.as_str () is other                    =
+      return Err "unknown argument: {other}"
+  Some v = verb else return Err ("no command (serve or check-config)".to_string ())
+  absent = missing $ &o
+  | !absent.is_empty () =
+    return Err "required: {absent.join ", "}"
+  Ok $ Command::Run v (Box::new o)
+
+@cfg test
+strs : &[&str] -> Vec String
+strs xs = (xs.iter ().map (\x -> x.to_string ())).collect ()
+
+@cfg test
+full : Vec String
+full = strs (&["serve", "--listen", "10.233.2.1:3129", "--slot", "2", "--session-token-file", "/s/llm.token", "--credential-file", "/c/anthropic-oauth-token", "--upstream", "https://api.anthropic.com", "--audit-log", "/var/log/vgateway/agent-2.jsonl"])
+
+test "serve with every required option, the budgets defaulted"
+  parsed = parse_args $ &full ()
+  | parsed is Ok (Command::Run v o) =
+    assert_eq! \-> v \-> Verb::Serve
+    assert_eq! \-> o.slot \-> 2
+    assert_eq! \-> o.listen \-> "10.233.2.1:3129"
+    assert_eq! \-> o.budget_requests \-> 2000
+    assert_eq! \-> o.budget_output \-> 2000000
+  | parsed is other                  = panic! \-> "unexpected {other | ?}"
+
+test "the budgets are options"
+  mut args = full ()
+  args.extend (strs (&["--budget-requests", "5", "--budget-output-tokens", "0"]))
+  parsed = parse_args $ &args
+  | parsed is Ok (Command::Run _ o) =
+    assert_eq! \-> o.budget_requests \-> 5
+    assert_eq! \-> o.budget_output \-> 0
+  | parsed is other                 = panic! \-> "unexpected {other | ?}"
+
+test "a missing option, a bad number or no verb is a usage error"
+  assert! \-> (parse_args $ &strs (&["serve", "--slot", "1"])).is_err ()
+  assert! \-> (parse_args $ &strs (&["serve", "--slot", "x"])).is_err ()
+  verbless = ((full ()).into_iter ().skip 1).collect () : Vec String
+  assert! \-> (parse_args $ &verbless).is_err ()
+  assert! \-> (parse_args $ &strs (&["serve", "--bogus"])).is_err ()
+  assert_eq! \-> parse_args $ &strs (&["--help"]) \-> Ok Command::Help

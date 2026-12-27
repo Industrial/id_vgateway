@@ -1,0 +1,140 @@
+-- Redaction: known secret shapes in a JSON request body's string values
+-- become `[REDACTED]` before the body leaves for the upstream.
+--
+-- A body that is not JSON, or in which nothing matched, is forwarded byte
+-- for byte. A body that changed is re-serialised with its keys in their order
+-- (serde_json's `preserve_order`). Only the count reaches the audit log.
+
+import regex::Regex
+import serde_json::Value
+
+pub const MARK : &str = "[REDACTED]"
+
+-- The patterns, in the order they are applied: a PEM block first, so a key
+-- inside one is counted once.
+pub const PATTERNS : [&str; 5] = [
+  r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
+  r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,255}\b",
+  r"\bgithub_pat_[A-Za-z0-9_]{20,255}",
+  r"\bsk-ant-[A-Za-z0-9_\-]{8,}",
+  r"\bAKIA[0-9A-Z]{16}\b",
+]
+
+-- The compiled patterns, built once at start-up.
+@derive Debug Clone
+pub data Redactor
+  pub patterns (Vec Regex)
+
+@voltaic::allow unwrap
+pub redactor : Redactor
+redactor = Redactor {
+  patterns = (PATTERNS.iter ().map (\p -> (Regex::new p).expect "a redaction pattern")).collect (),
+}
+
+-- A string with every match replaced, and how many there were.
+pub cleaned : &Redactor -> &str -> (String, usize)
+cleaned r text =
+  mut out = text.to_string ()
+  mut n   = 0
+  mut it  = r.patterns.iter ()
+  loop
+    Some re = it.next () else break
+    found = (re.find_iter (&out)).count ()
+    | found > 0 =
+      n += found
+      out := (re.replace_all (&out) MARK).into_owned ()
+  (out, n)
+
+-- Every string value under `v`, cleaned in place; the count of matches.
+scrub : &Redactor -> &mut Value -> usize
+scrub r v =
+  | v is Value::String s =
+    (out, n) = cleaned r $ s.as_str ()
+    | n > 0 =
+      *s := out
+    n
+  | v is Value::Array xs =
+    (xs.iter_mut ().map (\x -> scrub r x)).sum ()
+  | v is Value::Object m =
+    (m.values_mut ().map (\x -> scrub r x)).sum ()
+  | _ = 0
+
+-- Whether a body looks like a JSON object or array (the only ones parsed).
+json_like : &[u8] -> bool
+json_like body =
+  first = body.iter ().find (\b -> !b.is_ascii_whitespace ())
+  first == Some (&b'{') || first == Some (&b'[')
+
+-- The body to forward and the number of redactions.
+pub redacted : &Redactor -> &[u8] -> (Vec u8, usize)
+redacted r body =
+  | !(json_like body) =
+    (body.to_vec (), 0)
+  | _ =
+    parsed = serde_json::from_slice body : Result Value serde_json::Error
+    | parsed is Ok v =
+      mut doc = v
+      n = scrub r (&mut doc)
+      | n == 0 =
+        (body.to_vec (), 0)
+      | _ =
+        ((serde_json::to_vec (&doc)).unwrap_or (body.to_vec ()), n)
+    | _ =
+      (body.to_vec (), 0)
+
+@cfg test
+text_of : (Vec u8, usize) -> (String, usize)
+text_of got = ((String::from_utf8 got.0).expect "utf-8", got.1)
+
+test "a GitHub token, an Anthropic key and an AWS key in a message are redacted"
+  r = redactor ()
+  body = r#"{"model":"m","messages":[{"role":"user","content":"push with ghp_abcdefghijklmnopqrstuvwxyz0123456789 and sk-ant-api03-AbCdEf0123456789_xyz-QQ, aws AKIAIOSFODNN7EXAMPLE ok"}]}"#
+  (out, n) = text_of $ redacted (&r) (body.as_bytes ())
+  assert_eq! \-> n \-> 3
+  assert! \-> !(out.contains "ghp_abc")
+  assert! \-> !(out.contains "sk-ant-api03")
+  assert! \-> !(out.contains "AKIAIOSFODNN7EXAMPLE")
+  assert! \-> out.contains "push with [REDACTED] and [REDACTED], aws [REDACTED] ok"
+  assert! \-> out.starts_with r#"{"model":"m","messages""#
+
+test "every GitHub token prefix, and fine-grained tokens"
+  r = redactor ()
+  each = ["gho_", "ghu_", "ghs_", "ghr_"]
+  mut it = each.iter ()
+  loop
+    Some p = it.next () else break
+    (out, n) = cleaned (&r) $ &"x {p}0123456789abcdefghijABCDEFGHIJ y"
+    assert_eq! \-> n \-> 1
+    assert_eq! \-> out \-> "x [REDACTED] y"
+  (out, n) = cleaned (&r) "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz"
+  assert_eq! \-> n \-> 1
+  assert_eq! \-> out \-> MARK
+
+test "PEM and OpenSSH private key blocks are redacted whole, even unterminated"
+  r = redactor ()
+  -- Assembled, so the source holds no key-shaped block for a scanner to flag.
+  pem = ["key:\n-----BEGIN RSA ", "PRIVATE KEY-----\nMIIEow\nAKIAIOSFODNN7EXAMPLE\n-----END RSA ", "PRIVATE KEY-----\ndone"].concat ()
+  (out, n) = cleaned (&r) $ &pem
+  assert_eq! \-> n \-> 1
+  assert_eq! \-> out \-> "key:\n[REDACTED]\ndone"
+  ssh = ["-----BEGIN OPENSSH ", "PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH ", "PRIVATE KEY-----"].concat ()
+  assert_eq! \-> cleaned (&r) (&ssh) \-> (MARK.to_string (), 1)
+  cut = "a -----BEGIN PRIVATE KEY-----\nMIIE"
+  assert_eq! \-> cleaned (&r) cut \-> ("a [REDACTED]".to_string (), 1)
+
+test "a body with nothing to redact, or that is not JSON, is forwarded byte for byte"
+  r = redactor ()
+  body = r#"{ "z": 1,   "a": "plain" }"#
+  assert_eq! \-> redacted (&r) (body.as_bytes ()) \-> (body.as_bytes ().to_vec (), 0)
+  raw = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+  assert_eq! \-> redacted (&r) (raw.as_bytes ()) \-> (raw.as_bytes ().to_vec (), 0)
+  broken = r#"{"a": "ghp_abcdefghijklmnopqrstuvwxyz0123456789""#
+  assert_eq! \-> (redacted (&r) (broken.as_bytes ())).1 \-> 0
+
+test "keys keep their order and object keys are never touched"
+  r = redactor ()
+  body = r#"{"z":"AKIAIOSFODNN7EXAMPLE","a":["AKIAIOSFODNN7EXAMPLE",{"AKIAIOSFODNN7EXAMPLE":2}]}"#
+  (out, n) = text_of $ redacted (&r) (body.as_bytes ())
+  assert_eq! \-> n \-> 2
+  expected = r#"{"z":"[REDACTED]","a":["[REDACTED]",{"AKIAIOSFODNN7EXAMPLE":2}]}"#
+  assert_eq! \-> out \-> expected

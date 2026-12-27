@@ -1,0 +1,291 @@
+-- The gateway end to end, in-process: a mock upstream on loopback (plain
+-- HTTP), the gateway in front of it, and a client playing the guest. Nothing
+-- talks to Anthropic; the credential and the tokens are fakes.
+--
+-- The streaming check is causal, not timed: the mock sends its first event,
+-- then waits for the test to release it before sending the rest. The client
+-- reading the first event at all proves the gateway passed it on before the
+-- last one existed.
+
+import std::net::SocketAddr
+import std::sync::{Arc, Mutex}
+import std::time::Duration
+import axum::body::Bytes
+import axum::extract::{Request, State}
+import axum::http::{StatusCode, header}
+import axum::response::{IntoResponse, Response}
+import tokio::net::TcpListener
+import tokio::sync::Notify
+import id_effect::{Effect, HNil, Never, Runtime, Stream, from_async, succeed}
+import id_effect_axum::{ConnectionLimits, serve_listener}
+import id_effect_axum::body::stream_body
+import id_effect_platform::http::{HttpBody, HttpClientService, HttpRequest}
+
+import crate::app::{bound, serving}
+import crate::proxy::{Settings, client_for, gateway}
+import crate::redact::redactor
+import crate::session::{Budget, session_id}
+
+-- What the mock upstream was sent.
+@derive Debug Clone
+pub data Seen
+  pub target        String
+  pub authorization String
+  pub version       String
+  pub body          String
+
+@derive Clone
+pub data Mock
+  pub seen    (Arc (Mutex (Vec Seen)))
+  pub release (Arc Notify)
+
+first_event : String
+first_event = ["event: message_start\n", r#"data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":9,"output_tokens":1}}}"#, "\n\n"].concat ()
+
+last_events : String
+last_events = ["event: content_block_delta\n", r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#, "\n\nevent: message_delta\n", r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#, "\n\nevent: message_stop\n", r#"data: {"type":"message_stop"}"#, "\n\n"].concat ()
+
+-- The rest of the stream, once the test releases it.
+released : Arc Notify -> Effect (Option (Bytes, u8)) Never HNil
+released release = from_async $ move \-> async move
+  <- release.notified ()
+  Ok $ Some (Bytes::from (last_events ()), 2)
+
+step : Arc Notify -> u8 -> Effect (Option (Bytes, u8)) Never HNil
+step release n =
+  | n == 0 = succeed $ Some (Bytes::from (first_event ()), 1)
+  | n == 1 = released release
+  | _      = succeed None
+
+sse : Arc Notify -> Response
+sse release =
+  events = Stream::unfold_effect 0 (move \n -> step (release.clone ()) n)
+  (StatusCode::OK, [(header::CONTENT_TYPE, "text/event-stream")], stream_body events).into_response ()
+
+message : Response
+message =
+  body = r#"{"id":"msg_2","type":"message","content":[],"usage":{"input_tokens":3,"output_tokens":5}}"#
+  (StatusCode::OK, [(header::CONTENT_TYPE, "application/json"), (header::HeaderName::from_static "request-id", "req_mock")], body).into_response ()
+
+header_of : &axum::http::HeaderMap -> &str -> String
+header_of h name = (((h.get name).and_then (\v -> v.to_str ().ok ())).unwrap_or "").to_string ()
+
+mock_handle : async State Mock -> Request -> Response
+mock_handle st req =
+  m = st.0
+  (parts, body) = req.into_parts ()
+  read <- axum::body::to_bytes body 1048576
+  text = (String::from_utf8_lossy (&read.unwrap_or_default ())).to_string ()
+  seen = Seen {
+    target = ((parts.uri.path_and_query ()).map (\pq -> pq.as_str ().to_string ())).unwrap_or_default (),
+    authorization = header_of (&parts.headers) "authorization",
+    version = header_of (&parts.headers) "anthropic-version",
+    body = text.clone (),
+  }
+  (m.seen.lock ().expect "the log").push seen
+  | text.contains "\"stream\":true" = sse $ m.release.clone ()
+  | _                               = message ()
+
+-- Serve the mock on `listener` for as long as the test runs.
+mock_serving : TcpListener -> Mock -> Effect () String HNil
+mock_serving listener m =
+  app = ((axum::Router::new ()).fallback mock_handle).with_state m
+  (from_async (move \-> serve_listener listener app (ConnectionLimits::default ()) (std::future::pending ()))).map_err (\e -> "{e}")
+
+on : given <A: Send + 'static> &Runtime -> Effect A String HNil -> Result A String
+on rt eff =
+  handle = rt.fork eff
+  (rt.block_on (handle.join ())).into_result ().map_err (\c -> "{c | ?}")
+
+
+addr_of : &TcpListener -> SocketAddr
+addr_of l = (l.local_addr ()).expect "an address"
+
+data Rig
+  rt       Runtime
+  base     String
+  mock     Mock
+  dir      std::path::PathBuf
+  token    String
+  client   HttpClientService
+
+scratch : &std::path::Path -> &str -> String
+scratch dir name = (dir.join name).to_string_lossy ().to_string ()
+
+-- The mock, and a gateway for slot 3 in front of it: session token
+-- `session-one`, credential `fake-credential-xyz`, three requests a session.
+rig : Rig
+rig =
+  rt = (Runtime::new ()).expect "a runtime"
+  dir = (std::env::temp_dir ()).join "vgateway-itest-{std::process::id ()}"
+  (std::fs::create_dir_all $ &dir).expect "scratch"
+  (std::fs::write (scratch (&dir) "llm.token") "session-one\n").expect "token"
+  (std::fs::write (scratch (&dir) "credential") "fake-credential-xyz\n").expect "credential"
+  mock = Mock {
+    seen = Arc::new $ Mutex::new $ Vec::new (),
+    release = Arc::new $ Notify::new (),
+  }
+  loopback = ("127.0.0.1:0".parse () : Result SocketAddr std::net::AddrParseError).expect "an address"
+  up = (on (&rt) $ (bound loopback).map_err (\e -> "{e}")).expect "the mock's listener"
+  up_addr = addr_of $ &up
+  _ := rt.fork $ mock_serving up (mock.clone ())
+  settings = Settings {
+    slot = 3,
+    token_file = scratch (&dir) "llm.token",
+    credential_file = scratch (&dir) "credential",
+    upstream = "http://{up_addr}",
+    audit_log = scratch (&dir) "audit.jsonl",
+    budget = Budget {
+      requests = 3,
+      output_tokens = 0,
+    },
+  }
+  gw = gateway settings (redactor ())
+  front = (on (&rt) $ (bound loopback).map_err (\e -> "{e}")).expect "the gateway's listener"
+  gw_addr = addr_of $ &front
+  _ := rt.fork $ (serving front gw (std::future::pending ())).map_err (\e -> "{e}")
+  Rig {
+    rt,
+    base = "http://{gw_addr}",
+    mock,
+    dir,
+    token = "session-one".to_string (),
+    client = client_for "http://127.0.0.1:1",
+  }
+
+-- A guest's request: (status, headers, the body still to read).
+type Answer = (u16, Vec (String, String), HttpBody)
+
+sent : &Rig -> &str -> &str -> Option String -> &str -> Result Answer String
+sent r method target bearer body =
+  mut req = HttpRequest {
+    max_body_bytes = Some usize::MAX,
+    ...HttpRequest::post "{r.base}{target}" (body.as_bytes ().to_vec ())
+  }
+  | method == "GET" =
+    req.method := id_effect_platform::http::HttpMethod::Get
+    req.body := None
+  req.headers.push (("anthropic-version".to_string (), "2023-06-01".to_string ()))
+  req.headers.push (("content-type".to_string (), "application/json".to_string ()))
+  | bearer is Some b =
+    req.headers.push (("authorization".to_string (), "Bearer {b}"))
+  eff = (r.client.0.execute_stream req).map_err (\e -> "{e}")
+  on (&r.rt) $ eff.map (\resp -> (resp.status, resp.headers, resp.body))
+
+-- The next chunk of a body, failing the test after 10 s without one.
+chunk : &Rig -> &HttpBody -> Result (Option (Vec u8)) String
+chunk r b =
+  eff = ((b.next_chunk ()).map_err (\e -> "{e}")).timeout_fail (Duration::from_secs 10) (\-> "no chunk within 10 s".to_string ())
+  on (&r.rt) eff
+
+rest : &Rig -> HttpBody -> Result String String
+rest r b =
+  eff = ((b.collect ()).map_err (\e -> "{e}")).timeout_fail (Duration::from_secs 10) (\-> "no end within 10 s".to_string ())
+  (on (&r.rt) eff).map (\v -> (String::from_utf8_lossy (&v)).to_string ())
+
+seen_of : &Rig -> Vec Seen
+seen_of r = (r.mock.seen.lock ().expect "the log").clone ()
+
+-- The audit log's lines, once there are `n` (a streamed request's line is
+-- written when its body ends, a moment after the client read the end).
+audit_lines : &Rig -> usize -> Vec serde_json::Value
+audit_lines r n =
+  path = scratch (&r.dir) "audit.jsonl"
+  mut tries = 0
+  mut text = (std::fs::read_to_string (&path)).unwrap_or_default ()
+  loop
+    | text.lines ().count () >= n || tries > 100 =
+      break
+    tries += 1
+    std::thread::sleep $ Duration::from_millis 50
+    text := (std::fs::read_to_string (&path)).unwrap_or_default ()
+  ((text.lines ().map (\l -> serde_json::from_str l)).filter_map (\v -> v.ok ())).collect ()
+
+field : &serde_json::Value -> &str -> String
+field v name =
+  x = &v[name]
+  | x.is_string () = (x.as_str ().unwrap_or "").to_string ()
+  | _              = x.to_string ()
+
+test "health, 401, the bearer swap, redaction, SSE streamed through, 429 at the budget, a new session, the audit log"
+  r = rig ()
+
+  -- Health needs no token and reaches nothing upstream.
+  (status, _, body) = (sent (&r) "GET" "/vgateway/health" None "").expect "health"
+  assert_eq! \-> status \-> 200
+  assert_eq! \-> (rest (&r) body).expect "ok" \-> "ok"
+
+  -- A wrong bearer, and none at all: 401 in the API's shape, nothing forwarded.
+  (status, _, body) = (sent (&r) "POST" "/v1/messages" (Some ("guessed".to_string ())) r#"{}"#).expect "401"
+  assert_eq! \-> status \-> 401
+  denied = (rest (&r) body).expect "a body"
+  assert! \-> denied.contains "authentication_error"
+  (status, _, _) = (sent (&r) "POST" "/v1/messages" None r#"{}"#).expect "401"
+  assert_eq! \-> status \-> 401
+  assert! \-> (seen_of (&r)).is_empty ()
+
+  -- A message with a GitHub token in it: forwarded with the credential, redacted.
+  secretful = r#"{"model":"claude-x","max_tokens":10,"messages":[{"role":"user","content":"token ghp_abcdefghijklmnopqrstuvwxyz0123456789 here"}]}"#
+  (status, headers, body) = (sent (&r) "POST" "/v1/messages?beta=true" (Some (r.token.clone ())) secretful).expect "forwarded"
+  assert_eq! \-> status \-> 200
+  assert! \-> headers.iter ().any (\kv -> kv.0 == "request-id" && kv.1 == "req_mock")
+  assert! \-> ((rest (&r) body).expect "a body").contains "\"output_tokens\":5"
+  upstream = seen_of $ &r
+  assert_eq! \-> upstream.len () \-> 1
+  assert_eq! \-> upstream[0].authorization \-> "Bearer fake-credential-xyz"
+  assert_eq! \-> upstream[0].target \-> "/v1/messages?beta=true"
+  assert_eq! \-> upstream[0].version \-> "2023-06-01"
+  assert! \-> upstream[0].body.contains "token [REDACTED] here"
+  assert! \-> !(upstream[0].body.contains "ghp_")
+
+  -- A stream: the first event arrives while the mock still holds the rest.
+  streaming = r#"{"model":"claude-x","max_tokens":10,"stream":true,"messages":[]}"#
+  (status, headers, body) = (sent (&r) "POST" "/v1/messages" (Some (r.token.clone ())) streaming).expect "a stream"
+  assert_eq! \-> status \-> 200
+  assert! \-> headers.iter ().any (\kv -> kv.0 == "content-type" && kv.1.starts_with "text/event-stream")
+  first = (chunk (&r) (&body)).expect "the first event"
+  first_text = (String::from_utf8_lossy (&first.unwrap_or_default ())).to_string ()
+  assert! \-> first_text.contains "message_start"
+  assert! \-> !(first_text.contains "message_stop")
+  r.mock.release.notify_one ()
+  tail = (rest (&r) body).expect "the rest"
+  assert! \-> tail.contains "message_stop"
+
+  -- The third request of the session is the last the budget allows.
+  (status, _, body) = (sent (&r) "GET" "/v1/models" (Some (r.token.clone ())) "").expect "third"
+  assert_eq! \-> status \-> 200
+  _ := rest (&r) body
+  (status, _, body) = (sent (&r) "POST" "/v1/messages" (Some (r.token.clone ())) r#"{}"#).expect "429"
+  assert_eq! \-> status \-> 429
+  assert! \-> ((rest (&r) body).expect "a body").contains "rate_limit_error"
+  assert_eq! \-> (seen_of (&r)).len () \-> 3
+
+  -- A new session (the file changed): the old token is out, the new one starts at zero.
+  (std::fs::write (scratch (&r.dir) "llm.token") "session-two").expect "token"
+  (status, _, _) = (sent (&r) "POST" "/v1/messages" (Some (r.token.clone ())) r#"{}"#).expect "stale"
+  assert_eq! \-> status \-> 401
+  (status, _, body) = (sent (&r) "POST" "/v1/messages" (Some ("session-two".to_string ())) r#"{}"#).expect "new session"
+  assert_eq! \-> status \-> 200
+  _ := rest (&r) body
+
+  -- One line per request but the health check, none with a secret in it.
+  lines = audit_lines (&r) 8
+  assert_eq! \-> lines.len () \-> 8
+  text = (std::fs::read_to_string (scratch (&r.dir) "audit.jsonl")).expect "the log"
+  assert! \-> !(text.contains "session-one") && !(text.contains "fake-credential") && !(text.contains "ghp_")
+  outcomes = (lines.iter ().map (\l -> field l "outcome")).collect () : Vec String
+  assert_eq! \-> (outcomes.iter ().filter (\o -> *o == "unauthorized")).count () \-> 3
+  assert_eq! \-> (outcomes.iter ().filter (\o -> *o == "forwarded")).count () \-> 4
+  assert_eq! \-> (outcomes.iter ().filter (\o -> *o == "over_budget")).count () \-> 1
+  redacted = (lines.iter ().find (\l -> field l "redactions" == "1")).expect "the redacted request"
+  assert_eq! \-> field redacted "output_tokens" \-> "5"
+  assert_eq! \-> field redacted "path" \-> "/v1/messages"
+  assert_eq! \-> field redacted "session" \-> session_id "session-one"
+  assert_eq! \-> field redacted "slot" \-> "3"
+  streamed = (lines.iter ().find (\l -> field l "output_tokens" == "7")).expect "the streamed request"
+  assert_eq! \-> field streamed "status" \-> "200"
+  assert! \-> field streamed "bytes_out" == (first_text.len () + tail.len ()).to_string ()
+  over = (lines.iter ().find (\l -> field l "outcome" == "over_budget")).expect "the refused request"
+  assert_eq! \-> field over "status" \-> "429"
+  println! \-> "sample audit line: {(text.lines ().find (\l -> l.contains "\"output_tokens\":7")).unwrap_or ""}"
+  (std::fs::remove_dir_all $ &r.dir).ok ()

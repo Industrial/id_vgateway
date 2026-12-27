@@ -1,0 +1,187 @@
+-- The program.
+--
+--   serve         bind the listen address, then serve until SIGTERM or SIGINT
+--                 (id_effect_axum's `wait_for_shutdown`: requests in flight are
+--                 drained, and every one still leaves its audit line)
+--   check-config  the options and files, checked; nothing is served
+--
+-- `main` runs it under id_effect_cli's `run_main`: exit 0, or 1 with the error.
+
+import std::future::Future
+import std::net::SocketAddr
+import tokio::net::TcpListener
+import id_effect::{Effect, HNil, effect, fail, from_async, succeed, suspend}
+import id_effect_axum::{ConnectionLimits, serve_listener, wait_for_shutdown}
+
+import crate::cli::{Command, Options, USAGE, Verb, parse_args}
+import crate::common::{GatewayError, lifted}
+import crate::proxy::{Gateway, Settings, gateway, host_of, router, secret_of}
+import crate::redact::redactor
+import crate::session::Budget
+
+-- The address to listen on.
+pub address_of : &str -> Result SocketAddr GatewayError
+address_of listen = listen.parse ().map_err (\e -> GatewayError::Config "--listen {listen}: {e}")
+
+-- The upstream base URL, without a trailing slash; only http and https.
+pub upstream_of : &str -> Result String GatewayError
+upstream_of url =
+  base = url.trim_end_matches '/'
+  plain = base.starts_with "https://" || base.starts_with "http://"
+  | !plain || (host_of base).is_none () =
+    Err $ GatewayError::Config "--upstream {url}: not an http(s) URL with a host"
+  | base.contains '?' || base.contains '#' =
+    Err $ GatewayError::Config "--upstream {url}: no query or fragment"
+  | _ =
+    Ok $ base.to_string ()
+
+pub settings_of : &Options -> Result Settings GatewayError
+settings_of o =
+  upstream = (upstream_of $ &o.upstream)?
+  Ok $ Settings {
+    slot = o.slot,
+    token_file = o.token_file.clone (),
+    credential_file = o.credential_file.clone (),
+    upstream,
+    audit_log = o.audit_log.clone (),
+    budget = Budget {
+      requests = o.budget_requests,
+      output_tokens = o.budget_output,
+    },
+  }
+
+-- What check-config reports, one line per check, and whether all passed. A
+-- missing session token is not a failure (no session yet); the credential's
+-- value is never printed.
+pub checked : &Options -> (Vec String, bool)
+checked o =
+  mut lines = Vec::new ()
+  mut ok = true
+  | address_of (&o.listen) is Err e =
+    lines.push "fail  {e}"
+    ok := false
+
+  | upstream_of (&o.upstream) is Err e =
+    lines.push "fail  {e}"
+    ok := false
+
+  credential = secret_of $ &o.credential_file
+  | credential.is_empty () =
+    lines.push "fail  --credential-file {o.credential_file}: missing or empty"
+    ok := false
+  | _ =
+    lines.push "ok    --credential-file {o.credential_file}: {credential.len ()} bytes"
+
+  | (secret_of (&o.token_file)).is_empty () =
+    lines.push "warn  --session-token-file {o.token_file}: missing or empty (every request is refused until a session starts)"
+  | _ =
+    lines.push "ok    --session-token-file {o.token_file}"
+
+  log = ((((std::fs::OpenOptions::new ()).append true).create true).open (&o.audit_log)).map_err (\e -> "{e}")
+  | log is Err e =
+    lines.push "fail  --audit-log {o.audit_log}: {e}"
+    ok := false
+  | _ =
+    lines.push "ok    --audit-log {o.audit_log}"
+  (lines, ok)
+
+-- The listener, bound before serving.
+pub bound : SocketAddr -> Effect TcpListener GatewayError HNil
+bound addr = (from_async (move \-> TcpListener::bind addr)).map_err (move \e -> GatewayError::Config "binding {addr}: {e}")
+
+-- Serve `gw` on `listener` until `stop` completes.
+pub serving : given <F: Future<Output = ()> + Send + 'static> TcpListener -> Gateway -> F -> Effect () GatewayError HNil
+serving listener gw stop =
+  app = router gw
+  (from_async (move \-> serve_listener listener app (ConnectionLimits::default ()) stop)).map_err (\e -> GatewayError::Config "serving: {e}")
+
+-- SIGTERM or SIGINT.
+signalled : async ()
+signalled =
+  reason <- wait_for_shutdown ()
+  eprintln! \-> "vgateway: shutting down ({reason | ?})"
+  ()
+
+served : Options -> Effect () GatewayError HNil
+served o =
+  addr = address_of $ &o.listen
+  s = settings_of $ &o
+  (lifted addr).flat_map (move \a -> (lifted s).flat_map (move \st -> listening a st))
+
+listening : SocketAddr -> Settings -> Effect () GatewayError HNil
+listening addr st =
+  slot = st.slot
+  upstream = st.upstream.clone ()
+  gw = gateway st (redactor ())
+  (bound addr).flat_map (move \l -> announced slot addr upstream l gw)
+
+announced : u32 -> SocketAddr -> String -> TcpListener -> Gateway -> Effect () GatewayError HNil
+announced slot addr upstream l gw =
+  eprintln! \-> "vgateway: slot {slot} listening on {addr}, forwarding to {upstream}"
+  serving l gw (signalled ())
+
+-- The program for a parsed command line (or the usage error).
+pub program : Result Command String -> Effect () GatewayError HNil
+program parsed =
+  | parsed is Err why                         = fail $ GatewayError::Usage "{why}\n{USAGE}"
+  | parsed is Ok (Command::Help)              = succeed (())
+  | parsed is Ok (Command::Run v o)           = run v $ (*o).clone ()
+
+run : Verb -> Options -> Effect () GatewayError HNil
+run v o =
+  | v == Verb::Check =
+    suspend $ move \-> reported $ checked (&o)
+  | _                = served o
+
+reported : (Vec String, bool) -> Effect () GatewayError HNil
+reported got =
+  println! \-> "{got.0.join "\n"}"
+  | got.1 = succeed (())
+  | _     = fail $ GatewayError::Config ("check-config: a check failed".to_string ())
+
+-- On a fiber of the runtime's executor: `run_main` polls its root outside the
+-- executor's context, where binding a socket would panic.
+supervised : Effect () GatewayError HNil -> Effect () GatewayError HNil
+supervised eff = effect!
+  let child = ~eff.fork();
+  ~child.join::<HNil>()
+
+-- The process.
+pub main_code : std::process::ExitCode
+main_code =
+  args   = ((std::env::args ()).skip 1).collect () : Vec String
+  parsed = parse_args $ &args
+  | parsed == Ok Command::Help =
+    println! \-> "{USAGE}"
+    std::process::ExitCode::SUCCESS
+  | _                          = id_effect_cli::run_main (supervised $ program parsed) HNil (id_effect_cli::RunMainConfig::default ())
+
+test "the listen address and the upstream are checked"
+  assert! \-> (address_of "10.233.2.1:3129").is_ok ()
+  assert! \-> (address_of "10.233.2.1").is_err ()
+  assert_eq! \-> (upstream_of "https://api.anthropic.com/").ok () \-> Some ("https://api.anthropic.com".to_string ())
+  assert! \-> (upstream_of "ftp://x").is_err ()
+  assert! \-> (upstream_of "https://").is_err ()
+  assert! \-> (upstream_of "https://h/?a=1").is_err ()
+
+test "check-config fails on a missing credential and warns on a missing session"
+  dir = (std::env::temp_dir ()).join "vgateway-check-{std::process::id ()}"
+  (std::fs::create_dir_all $ &dir).expect "scratch"
+  path = \name -> (dir.join name).to_string_lossy ().to_string ()
+  o = Options {
+    listen = "127.0.0.1:3129".to_string (),
+    slot = 1,
+    token_file = path "llm.token",
+    credential_file = path "cred",
+    upstream = "https://api.anthropic.com".to_string (),
+    audit_log = path "a.jsonl",
+    ...crate::cli::defaults ()
+  }
+  (lines, ok) = checked $ &o
+  assert! \-> !ok
+  assert! \-> lines.iter ().any (\l -> l.starts_with "warn  --session-token-file")
+  (std::fs::write (path "cred") "fake-credential\n").expect "write"
+  (lines2, ok2) = checked $ &o
+  assert! \-> ok2
+  assert! \-> !((lines2.join "\n").contains "fake-credential")
+  (std::fs::remove_dir_all $ &dir).ok ()

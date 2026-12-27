@@ -1,0 +1,17 @@
+-- What every vgateway module shares: the error type and the Result-to-Effect lift.
+
+import id_effect::{Effect, HNil, fail, succeed}
+
+-- Why vgateway stopped, or why one request could not be forwarded. `Usage`
+-- is the operator's; `Config` a file or address that is not usable; `Upstream`
+-- the upstream that could not be reached or broke off mid-body.
+pub errors GatewayError
+  Usage String     "{0}"
+  Config String    "{0}"
+  Upstream String  "{0}"
+
+-- An effect for a computed result: the planned failure stays typed.
+pub lifted : given <A: Send + 'static> Result A GatewayError -> Effect A GatewayError HNil
+lifted r =
+  | r is Ok a  = succeed a
+  | r is Err e = fail e
