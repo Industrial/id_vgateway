@@ -1,0 +1,138 @@
+-- The session: who may talk through the gateway, and how much.
+--
+-- A session is one value of the slot's token file. The bearer a request
+-- carries must equal it (both are hashed and the digests compared in constant
+-- time, so neither the value nor its length leaks through timing). The
+-- budget counts requests and output tokens per session: a new value in the
+-- file starts from zero.
+
+import std::sync::{Arc, Mutex}
+import sha2::{Digest, Sha256}
+import subtle::ConstantTimeEq
+
+pub type Key = [u8; 32]
+
+pub digest : &str -> Key
+digest token = (Sha256::digest (token.as_bytes ())).into ()
+
+-- The id a session is logged under: the first 8 hex digits of its token's
+-- SHA-256, never the token.
+pub session_id : &str -> String
+session_id token =
+  | token.is_empty () = String::new ()
+  | _                 = (((digest token).iter ().take 4).map (\b -> "{b | 02x}")).collect ()
+
+-- Whether a request's bearer is the session's. No session (an empty or
+-- missing file) lets no one in.
+pub admitted : &str -> &str -> bool
+admitted expected presented =
+  | expected.is_empty () = false
+  | _                    = bool::from $ (digest expected).ct_eq (&digest presented)
+
+-- The bearer of an `Authorization` header value: `Bearer <token>`.
+pub bearer : &str -> Option String
+bearer header =
+  (scheme, rest) = (header.trim ().split_once ' ')?
+  | scheme.eq_ignore_ascii_case "bearer" = Some $ rest.trim ().to_string ()
+  | _                                    = None
+
+-- The limits; 0 is no limit.
+@derive Debug Clone Copy PartialEq Eq
+pub data Budget
+  pub requests      u64
+  pub output_tokens u64
+
+@derive Debug Clone Default PartialEq Eq
+pub data Tally
+  pub key           Key
+  pub requests      u64
+  pub output_tokens u64
+
+-- The current session's tally, shared by every request.
+@derive Clone Default
+pub data Ledger
+  pub tally (Arc (Mutex Tally))
+
+pub ledger : Ledger
+ledger = Ledger::default ()
+
+-- The tally for `key`, reset when the session changed.
+current : &mut Tally -> &Key -> ()
+current t key =
+  | t.key != *key =
+    t.key := *key
+    t.requests := 0
+    t.output_tokens := 0
+  ()
+
+-- Whether a request of session `key` may go upstream; it is counted when it may.
+-- Err is why not, for the 429.
+pub admit : &Ledger -> &Key -> Budget -> Result () String
+admit l key b =
+  mut t = (l.tally.lock ()).unwrap_or_else (\p -> p.into_inner ())
+  current (&mut t) key
+  | b.requests > 0 && t.requests >= b.requests =
+    Err "{t.requests} of {b.requests} requests used"
+  | b.output_tokens > 0 && t.output_tokens >= b.output_tokens =
+    Err "{t.output_tokens} of {b.output_tokens} output tokens used"
+  | _ =
+    t.requests += 1
+    Ok ()
+
+-- A response's output tokens, charged to session `key` (unless it has ended).
+pub charge : &Ledger -> &Key -> u64 -> ()
+charge l key tokens =
+  mut t = (l.tally.lock ()).unwrap_or_else (\p -> p.into_inner ())
+  | t.key == *key =
+    t.output_tokens += tokens
+  ()
+
+pub tally_of : &Ledger -> Tally
+tally_of l = ((l.tally.lock ()).unwrap_or_else (\p -> p.into_inner ())).clone ()
+
+test "the bearer must be the session's token; no session admits no one"
+  assert! \-> admitted "s3ss10n" "s3ss10n"
+  assert! \-> !(admitted "s3ss10n" "s3ss10N")
+  assert! \-> !(admitted "s3ss10n" "s3ss10n-and-more")
+  assert! \-> !(admitted "s3ss10n" "")
+  assert! \-> !(admitted "" "")
+
+test "a bearer is read from its header, case-insensitively"
+  assert_eq! \-> bearer "Bearer abc" \-> Some ("abc".to_string ())
+  assert_eq! \-> bearer "bearer   abc " \-> Some ("abc".to_string ())
+  assert_eq! \-> bearer "Basic abc" \-> None
+  assert_eq! \-> bearer "abc" \-> None
+
+test "the session id is 8 hex digits of the token's SHA-256"
+  assert_eq! \-> session_id "abc" \-> "ba7816bf"
+  assert_eq! \-> session_id "" \-> ""
+
+test "requests are counted per session, and a new token starts over"
+  l = ledger ()
+  a = digest "a"
+  b = Budget {
+    requests = 2,
+    output_tokens = 0,
+  }
+  assert! \-> (admit (&l) (&a) b).is_ok ()
+  assert! \-> (admit (&l) (&a) b).is_ok ()
+  assert! \-> (admit (&l) (&a) b).is_err ()
+  assert! \-> (admit (&l) (&digest "b") b).is_ok ()
+  assert_eq! \-> (tally_of (&l)).requests \-> 1
+
+test "output tokens close the session at the limit, and a stale charge is dropped"
+  l = ledger ()
+  a = digest "a"
+  b = Budget {
+    requests = 0,
+    output_tokens = 100,
+  }
+  assert! \-> (admit (&l) (&a) b).is_ok ()
+  charge (&l) (&a) 60
+  assert! \-> (admit (&l) (&a) b).is_ok ()
+  charge (&l) (&a) 40
+  why = admit (&l) (&a) b
+  assert_eq! \-> why \-> Err ("100 of 100 output tokens used".to_string ())
+  assert! \-> (admit (&l) (&digest "c") b).is_ok ()
+  charge (&l) (&a) 1000
+  assert_eq! \-> (tally_of (&l)).output_tokens \-> 0

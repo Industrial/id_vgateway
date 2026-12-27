@@ -1,0 +1,66 @@
+[package]
+name = "id_vgateway"
+version = "0.1.0"
+edition = "2024"
+authors = ["Industrial"]
+description = "The host-side LLM gateway for agent microVMs: swaps a per-session bearer for the host's Anthropic credential, streams responses through, redacts secrets, enforces a session budget and writes an audit log; written in Voltaic on id_effect"
+license = "MIT"
+repository = "https://github.com/Industrial/id_vgateway"
+readme = "README.md"
+keywords = ["llm", "gateway", "proxy", "agent", "voltaic"]
+categories = ["command-line-utilities", "network-programming"]
+# The crate is the Rust and Voltaic sources; the Nix and devenv files are for
+# the repository, not for crates.io.
+include = [
+  "src/**",
+  "build.rs",
+  "Cargo.toml",
+  "Cargo.lock",
+  "README.md",
+  "LICENSE",
+  "CHANGELOG.md",
+]
+
+build = "build.rs"
+
+[dependencies]
+# One id_effect version per build (types do not unify across versions): pinned exactly.
+id_effect = "=0.13.0"
+id_effect_cli = "=0.13.0"
+# The server (axum under id_effect_axum: a request is a fiber, a disconnect
+# interrupts it; response bodies are id_effect streams).
+id_effect_axum = "=0.13.0"
+# The upstream client: reqwest (rustls) behind the HttpClient capability, with
+# response bodies read chunk by chunk.
+id_effect_platform = "=0.13.0"
+axum = "0.8.9"
+bytes = "1"
+# Request bodies are JSON: redaction re-serialises them only when it changed
+# something, and keeps the keys in their order.
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+# The session id (a hash prefix of the session token) and the constant-time
+# token comparison (of the two tokens' digests, so the length does not leak).
+sha2 = "0.10"
+subtle = "2.6"
+# RFC 3339 timestamps for the audit log.
+humantime = "2"
+# The listener: bound before serving, so a test learns its port.
+tokio = { version = "1", features = ["net", "sync"] }
+
+# Voltaic as a library: build.rs compiles src/*.vlt to Rust. The published
+# crates ship their generated Rust, so no voltaic binary or bootstrap is needed.
+# Pinned exactly (0.2.0 had silent miscompiles). Bump deliberately and re-run the tests.
+[build-dependencies]
+voltaic-driver = "=3.1.0"
+voltaic-diag = "=3.1.0"
+
+[lib]
+name = "id_vgateway"
+path = "src/lib.rs"
+
+# Hosts, units and docs say `vgateway`.
+[[bin]]
+name = "vgateway"
+path = "src/main.rs"
