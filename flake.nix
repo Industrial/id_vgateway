@@ -1,0 +1,36 @@
+{
+  description = "id_vgateway: the host-side LLM gateway for agent microVMs: bearer swap, streaming, redaction, session budget, audit log";
+
+  # Consumers set `inputs.nixpkgs.follows`, so this pin only matters for
+  # building the repository on its own. The flake takes nothing from devenv:
+  # devenv.nix is the development environment, this file is what consumers get.
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs = {
+    self,
+    nixpkgs,
+  }: let
+    # systemd units and microvm.nix guests: Linux only.
+    systems = ["x86_64-linux" "aarch64-linux"];
+    forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+  in {
+    packages = forAllSystems (pkgs: rec {
+      id_vgateway = pkgs.callPackage ./nix/package.nix {};
+      default = id_vgateway;
+    });
+
+    overlays.default = final: _prev: {
+      id_vgateway = final.callPackage ./nix/package.nix {};
+    };
+
+    # No nixosModules: the consumer declares one unit per slot (see README.md),
+    # e.g. nixos-dotfiles' features/ai/agent-vm.
+
+    checks = forAllSystems (pkgs: {
+      # The package builds with its tests on (nix/package.nix: doCheck).
+      package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+    });
+
+    formatter = forAllSystems (pkgs: pkgs.alejandra);
+  };
+}
