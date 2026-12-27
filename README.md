@@ -44,6 +44,15 @@ good at its own slot's gateway, for one session.
   used on the host again. The gateway then has to run as the login's owner, with
   read access to that file only (see the consumer's unit).
 
+`vgateway check-config` says which kind it found, never the value (the path
+here is an example):
+
+```text
+ok    --credential-file /run/creds/anthropic: a bare token
+ok    --credential-file /run/creds/anthropic: a Claude login, valid for 412 more minutes
+fail  --credential-file /run/creds/anthropic: the operator's Claude login expired; use `claude` on the host once to refresh it
+```
+
 Written in [Voltaic](https://github.com/Industrial/voltaic) on
 [id_effect](https://github.com/Industrial/id_effect): axum under
 `id_effect_axum` (every request a fiber; a client that goes away interrupts
