@@ -288,4 +288,20 @@ test "health, 401, the bearer swap, redaction, SSE streamed through, 429 at the 
   over = (lines.iter ().find (\l -> field l "outcome" == "over_budget")).expect "the refused request"
   assert_eq! \-> field over "status" \-> "429"
   println! \-> "sample audit line: {(text.lines ().find (\l -> l.contains "\"output_tokens\":7")).unwrap_or ""}"
+
+  -- The operator's Claude login as the credential, read per request: its
+  -- access token goes upstream at once; once expired, nothing is forwarded.
+  login = \expires -> (serde_json::json! ({ "claudeAiOauth": { "accessToken": "fake-login-at", "refreshToken": "fake-login-rt", "expiresAt": expires } })).to_string ()
+  (std::fs::write (scratch (&r.dir) "credential") (login 4102444800000u64)).expect "login"
+  (status, _, body) = (sent (&r) "POST" "/v1/messages" (Some ("session-two".to_string ())) r#"{}"#).expect "via the login"
+  assert_eq! \-> status \-> 200
+  _ := rest (&r) body
+  upstream = seen_of $ &r
+  assert_eq! \-> upstream[upstream.len () - 1].authorization \-> "Bearer fake-login-at"
+  (std::fs::write (scratch (&r.dir) "credential") (login 1000u64)).expect "expired login"
+  (status, _, body) = (sent (&r) "POST" "/v1/messages" (Some ("session-two".to_string ())) r#"{}"#).expect "expired"
+  assert_eq! \-> status \-> 502
+  said = (rest (&r) body).expect "a body"
+  assert! \-> said.contains "expired" && !(said.contains "fake-login")
+  assert_eq! \-> (seen_of (&r)).len () \-> upstream.len ()
   (std::fs::remove_dir_all $ &r.dir).ok ()

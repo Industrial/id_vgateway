@@ -27,6 +27,7 @@ import id_effect_platform::error::HttpError
 import id_effect_platform::http::{HttpBody, HttpClientConfig, HttpClientService, HttpMethod, HttpRequest, ReqwestHttpClient, RetryPolicy, StreamingHttpResponse}
 import crate::audit::{Entry, Outcome, now_rfc3339, record}
 import crate::common::GatewayError
+import crate::credential::{clock_ms, credential_of}
 import crate::meter::{Kind, Meter, fed, finished, kind_of, meter}
 import crate::redact::{Redactor, redacted}
 import crate::session::{Budget, Key, Ledger, admit, admitted, bearer, charge, digest, session_id}
@@ -277,10 +278,11 @@ sent : Gateway -> Parts -> Bytes -> Arc Pending -> Effect Response GatewayError 
 sent gw parts bytes p =
   (body, n) = redacted (&gw.redactor) (&bytes)
   read_in (&p) (bytes.len () as u64) (n as u64)
-  credential = secret_of $ &gw.settings.credential_file
+  found = credential_of (&((std::fs::read_to_string (&gw.settings.credential_file)).unwrap_or_default ())) (clock_ms ())
+  credential = (found.clone ()).unwrap_or_default ()
   target = ((parts.uri.path_and_query ()).map (\pq -> pq.as_str ().to_string ())).unwrap_or ("/".to_string ())
-  | credential.is_empty () =
-    fail $ GatewayError::Config ("vgateway: no upstream credential".to_string ())
+  | found is Err e =
+    fail $ GatewayError::Config "vgateway: {e}"
   | method_of (&parts.method) is Some method =
     payload =
       | body.is_empty () = None
