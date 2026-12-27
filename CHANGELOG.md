@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - `--credential-file` may be Claude Code's login file: its `claudeAiOauth`
   access token is used while unexpired, re-read per request (account switches
