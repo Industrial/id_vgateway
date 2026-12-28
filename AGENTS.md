@@ -27,6 +27,7 @@ now nixos-dotfiles' `features/ai/agent-vm`. This repository has no NixOS module.
 | `src/itest.vlt` | The gateway end to end against a mock upstream (tests only) |
 | `src/lib.rs`, `src/main.rs` | `include!`s of the generated Rust, and the entry point |
 | `build.rs` | Compiles `src/*.vlt` into `OUT_DIR` with `voltaic-driver` |
+| `coverage.toml` | `min = N`, the coverage gate's minimum; nothing else is allowed in it |
 | `nix/package.nix` | The package, from `Cargo.lock` alone (no generated Cargo.nix) |
 | `devenv.nix` | The development environment; `flake.nix` never imports it |
 
@@ -37,8 +38,18 @@ Run everything through devenv; nothing else is assumed on PATH.
 ```sh
 devenv shell -- check       # fmt, clippy -D warnings, tests, cargo package
 devenv shell -- check-nix   # alejandra, nix flake check (the package with its tests)
+devenv shell -- coverage    # cargo llvm-cov, then id_vcov check against coverage.toml
 devenv test                 # both: the CI gate
 ```
+
+## Coverage
+
+Line coverage of the `.vlt` source is gated in CI (the `coverage` job, run by
+[id_vcov](https://github.com/Industrial/id_vcov) at the pin of flake.nix's
+`id_vcov` input) at the ratchet value in `coverage.toml` (`min = N`, nothing else).
+There are no exclusions and none may be added: no ignore comments, no exclude list,
+no path filter. A path without a test seam gets a capability with a live and an
+in-memory implementation, not an exception. The value may only rise.
 
 ## Rules
 
