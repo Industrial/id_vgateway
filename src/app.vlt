@@ -186,3 +186,80 @@ test "check-config fails on a missing credential and warns on a missing session"
   assert! \-> ok2
   assert! \-> !((lines2.join "\n").contains "fake-credential")
   (std::fs::remove_dir_all $ &dir).ok ()
+
+@cfg test
+options_in : &std::path::Path -> Options
+options_in dir = Options {
+  listen = "127.0.0.1:3129".to_string (),
+  slot = 1,
+  token_file = (dir.join "llm.token").to_string_lossy ().to_string (),
+  credential_file = (dir.join "cred").to_string_lossy ().to_string (),
+  upstream = "https://api.anthropic.com/".to_string (),
+  audit_log = (dir.join "a.jsonl").to_string_lossy ().to_string (),
+  ...crate::cli::defaults ()
+}
+
+@cfg test
+scratch : &str -> std::path::PathBuf
+scratch name =
+  dir = (std::env::temp_dir ()).join "vgateway-app-{name}-{std::process::id ()}"
+  (std::fs::create_dir_all $ &dir).expect "scratch"
+  dir
+
+@cfg test
+ran : Result Command String -> Result () String
+ran parsed = (id_effect::testing::run_test $ program parsed).into_result ().map_err (\c -> "{c | ?}")
+
+test "the settings are the options, the upstream without its trailing slash"
+  dir = scratch "settings"
+  o = options_in $ &dir
+  s = (settings_of $ &o).expect "settings"
+  assert_eq! \-> s.slot \-> 1
+  assert_eq! \-> s.upstream \-> "https://api.anthropic.com"
+  assert_eq! \-> s.token_file \-> o.token_file
+  assert_eq! \-> s.credential_file \-> o.credential_file
+  assert_eq! \-> s.audit_log \-> o.audit_log
+  assert_eq! \-> s.budget.requests \-> 2000
+  assert_eq! \-> s.budget.output_tokens \-> 2000000
+  bad = Options {
+    upstream = "ftp://x".to_string (),
+    ...o
+  }
+  assert! \-> (settings_of $ &bad).is_err ()
+  (std::fs::remove_dir_all $ &dir).ok ()
+
+test "check-config fails on a bad address, upstream and audit log, and passes a session token"
+  dir = scratch "bad"
+  (std::fs::write (dir.join "llm.token") "session\n").expect "token"
+  o = Options {
+    listen = "nowhere".to_string (),
+    upstream = "ftp://x".to_string (),
+    audit_log = dir.to_string_lossy ().to_string (),
+    ...options_in (&dir)
+  }
+  (lines, ok) = checked $ &o
+  assert! \-> !ok
+  assert! \-> lines.iter ().any (\l -> l.starts_with "fail  --listen nowhere")
+  assert! \-> lines.iter ().any (\l -> l.starts_with "fail  --upstream ftp://x")
+  assert! \-> lines.iter ().any (\l -> l.starts_with "ok    --session-token-file")
+  assert! \-> lines.iter ().any (\l -> l.starts_with "fail  --audit-log")
+  (std::fs::remove_dir_all $ &dir).ok ()
+
+test "the program: a usage error, help, and check-config passing and failing"
+  | ran (parse_args $ &["--bogus".to_string ()]) is Err why =
+    assert! \-> why.contains "unknown argument: --bogus"
+    assert! \-> why.contains "usage: vgateway"
+  | _ = panic! \-> "a usage error passed"
+  assert! \-> (ran $ Ok Command::Help).is_ok ()
+  dir = scratch "program"
+  (std::fs::write (dir.join "cred") "fake-credential\n").expect "credential"
+  o = options_in $ &dir
+  assert! \-> (ran $ Ok (Command::Run Verb::Check (Box::new (o.clone ())))).is_ok ()
+  missing = Options {
+    credential_file = (dir.join "none").to_string_lossy ().to_string (),
+    ...o
+  }
+  | ran (Ok (Command::Run Verb::Check (Box::new missing))) is Err why =
+    assert! \-> why.contains "check-config: a check failed"
+  | _ = panic! \-> "a failed check passed"
+  (std::fs::remove_dir_all $ &dir).ok ()

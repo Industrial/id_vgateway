@@ -16,7 +16,7 @@ import axum::http::{StatusCode, header}
 import axum::response::{IntoResponse, Response}
 import tokio::net::TcpListener
 import tokio::sync::Notify
-import id_effect::{Effect, HNil, Never, Runtime, Stream, from_async, succeed}
+import id_effect::{Effect, HNil, Never, Runtime, Schedule, Stream, fail, from_async, succeed, suspend}
 import id_effect_axum::{ConnectionLimits, serve_listener}
 import id_effect_axum::body::stream_body
 import id_effect_platform::http::{HttpBody, HttpClientService, HttpRequest}
@@ -57,6 +57,17 @@ step release n =
   | n == 1 = released release
   | _      = succeed None
 
+-- One event, then the upstream breaks off mid-body.
+breaking : u8 -> Effect (Option (Bytes, u8)) String HNil
+breaking n =
+  | n == 0 = succeed $ Some (Bytes::from (first_event ()), 1)
+  | _      = fail $ "the mock broke off".to_string ()
+
+broken : Response
+broken =
+  events = Stream::unfold_effect 0 breaking
+  (StatusCode::OK, [(header::CONTENT_TYPE, "text/event-stream")], stream_body events).into_response ()
+
 sse : Arc Notify -> Response
 sse release =
   events = Stream::unfold_effect 0 (move \n -> step (release.clone ()) n)
@@ -83,6 +94,7 @@ mock_handle st req =
     body = text.clone (),
   }
   (m.seen.lock ().expect "the log").push seen
+  | text.contains "\"break\":true"  = broken ()
   | text.contains "\"stream\":true" = sse $ m.release.clone ()
   | _                               = message ()
 
@@ -114,10 +126,10 @@ scratch dir name = (dir.join name).to_string_lossy ().to_string ()
 
 -- The mock, and a gateway for slot 3 in front of it: session token
 -- `session-one`, credential `fake-credential-xyz`, three requests a session.
-rig : Rig
-rig =
+rig : &str -> Rig
+rig name =
   rt = (Runtime::new ()).expect "a runtime"
-  dir = (std::env::temp_dir ()).join "vgateway-itest-{std::process::id ()}"
+  dir = (std::env::temp_dir ()).join "vgateway-itest-{name}-{std::process::id ()}"
   (std::fs::create_dir_all $ &dir).expect "scratch"
   (std::fs::write (scratch (&dir) "llm.token") "session-one\n").expect "token"
   (std::fs::write (scratch (&dir) "credential") "fake-credential-xyz\n").expect "credential"
@@ -186,19 +198,18 @@ rest r b =
 seen_of : &Rig -> Vec Seen
 seen_of r = (r.mock.seen.lock ().expect "the log").clone ()
 
+-- The audit log's text once it has `n` lines, else a failure to retry.
+logged : String -> usize -> Effect String String HNil
+logged path n = suspend $ move \-> ((Some $ (std::fs::read_to_string (&path)).unwrap_or_default ()).filter (\t -> t.lines ().count () >= n)).map_or (fail $ "fewer than {n} lines".to_string ()) succeed
+
 -- The audit log's lines, once there are `n` (a streamed request's line is
--- written when its body ends, a moment after the client read the end).
+-- written when its body ends, a moment after the client read the end), asked
+-- every 50 ms for 5 s.
 audit_lines : &Rig -> usize -> Vec serde_json::Value
 audit_lines r n =
   path = scratch (&r.dir) "audit.jsonl"
-  mut tries = 0
-  mut text = (std::fs::read_to_string (&path)).unwrap_or_default ()
-  loop
-    | text.lines ().count () >= n || tries > 100 =
-      break
-    tries += 1
-    std::thread::sleep $ Duration::from_millis 50
-    text := (std::fs::read_to_string (&path)).unwrap_or_default ()
+  schedule = (Schedule::spaced $ Duration::from_millis 50).intersect (Schedule::recurs 100)
+  text = (on (&r.rt) $ Effect::retry (move \-> logged (path.clone ()) n) schedule).unwrap_or_default ()
   ((text.lines ().map (\l -> serde_json::from_str l)).filter_map (\v -> v.ok ())).collect ()
 
 field : &serde_json::Value -> &str -> String
@@ -208,7 +219,7 @@ field v name =
   | _              = x.to_string ()
 
 test "health, 401, the bearer swap, redaction, SSE streamed through, 429 at the budget, a new session, the audit log"
-  r = rig ()
+  r = rig "flow"
 
   -- Health needs no token and reaches nothing upstream.
   (status, _, body) = (sent (&r) "GET" "/vgateway/health" None "").expect "health"
@@ -304,4 +315,14 @@ test "health, 401, the bearer swap, redaction, SSE streamed through, 429 at the 
   said = (rest (&r) body).expect "a body"
   assert! \-> said.contains "expired" && !(said.contains "fake-login")
   assert_eq! \-> (seen_of (&r)).len () \-> upstream.len ()
+  (std::fs::remove_dir_all $ &r.dir).ok ()
+
+test "an upstream that breaks off mid-body ends the guest's body in an error, logged as an upstream error"
+  r = rig "broken"
+  (status, _, body) = (sent (&r) "POST" "/v1/messages" (Some (r.token.clone ())) r#"{"break":true}"#).expect "an answer"
+  assert_eq! \-> status \-> 200
+  assert! \-> (rest (&r) body).is_err ()
+  lines = audit_lines (&r) 1
+  assert_eq! \-> lines.len () \-> 1
+  assert_eq! \-> field (&lines[0]) "outcome" \-> "upstream_error"
   (std::fs::remove_dir_all $ &r.dir).ok ()

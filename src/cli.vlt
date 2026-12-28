@@ -124,3 +124,12 @@ test "a missing option, a bad number or no verb is a usage error"
   assert! \-> (parse_args $ &verbless).is_err ()
   assert! \-> (parse_args $ &strs (&["serve", "--bogus"])).is_err ()
   assert_eq! \-> parse_args $ &strs (&["--help"]) \-> Ok Command::Help
+
+test "-h, check-config, and an option at the end without its value"
+  assert_eq! \-> parse_args $ &strs (&["-h"]) \-> Ok Command::Help
+  mut args = full ()
+  args[0] := "check-config".to_string ()
+  parsed = parse_args $ &args
+  | parsed is Ok (Command::Run v _) = assert_eq! \-> v \-> Verb::Check
+  | parsed is other                 = panic! \-> "unexpected {other | ?}"
+  assert_eq! \-> parse_args $ &strs (&["serve", "--listen"]) \-> Err ("--listen needs a value".to_string ())

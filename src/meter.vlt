@@ -205,3 +205,14 @@ test "an overlong line is skipped, and the next one still counts"
   fed (&mut m) (next.as_bytes ())
   assert_eq! \-> finished (&mut m) \-> 4
   assert! \-> m.line.capacity () < LINE_CAP
+
+test "a JSON body past BODY_CAP is no longer kept, and counts nothing"
+  mut m = meter Kind::Json
+  big = (std::iter::repeat_n (b' ') (BODY_CAP + 1)).collect () : Vec u8
+  fed (&mut m) (r#"{"usage":{"output_tokens":3},"#.as_bytes ())
+  fed (&mut m) (&big)
+  assert! \-> m.over
+  assert! \-> m.body.is_empty ()
+  fed (&mut m) (b"}")
+  assert! \-> m.body.is_empty ()
+  assert_eq! \-> finished (&mut m) \-> 0
