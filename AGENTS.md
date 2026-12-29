@@ -26,7 +26,9 @@ now nixos-dotfiles' `features/ai/agent-vm`. This repository has no NixOS module.
 | `src/app.vlt` | `serve` and `check-config`; `main_code` |
 | `src/itest.vlt` | The gateway end to end against a mock upstream (tests only) |
 | `src/lib.rs`, `src/main.rs` | `include!`s of the generated Rust, and the entry point |
-| `build.rs` | Compiles `src/*.vlt` into `OUT_DIR` with `voltaic-driver` |
+| `tests/vlt/binary.vlt` | The binary: `--help`, usage errors, `serve` on `127.0.0.1:0` until its SIGTERM |
+| `tests/suite.rs` | `include!`s of the compiled `tests/vlt` |
+| `build.rs` | Compiles `src/*.vlt` into `OUT_DIR` and `tests/vlt/*.vlt` into `OUT_DIR/tests` |
 | `coverage.toml` | `min = N`, the coverage gate's minimum; nothing else is allowed in it |
 | `nix/package.nix` | The package, from `Cargo.lock` alone (no generated Cargo.nix) |
 | `devenv.nix` | The development environment; `flake.nix` never imports it |
@@ -62,6 +64,8 @@ in-memory implementation, not an exception. The value may only rise.
   change, `cargo metadata` (or a build) updates it; never hand-edit it.
 - Behaviour changes need a test in the `.vlt` file they touch. Tests use fake
   tokens and credentials and a loopback mock; nothing may contact Anthropic.
+  Ports are ephemeral (`127.0.0.1:0`), never fixed, and a signal goes only to
+  a child the test started.
 - Never log, store or echo a token, the credential or a body. The audit line
   has a hash prefix for the session and a count for redactions.
 - The CLI flags are a contract with the consumer's units: keep them.

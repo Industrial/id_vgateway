@@ -394,3 +394,35 @@ test "the upstream host is what the SSRF guard exempts"
   assert_eq! \-> host_of "https://api.anthropic.com" \-> Some ("api.anthropic.com".to_string ())
   assert_eq! \-> host_of "http://127.0.0.1:8080" \-> Some ("127.0.0.1".to_string ())
   assert_eq! \-> host_of "http://[::1]:8080" \-> Some ("::1".to_string ())
+
+test "only GET, POST, PUT, DELETE and PATCH are forwarded"
+  assert_eq! \-> method_of (&Method::PUT) \-> Some HttpMethod::Put
+  assert_eq! \-> method_of (&Method::DELETE) \-> Some HttpMethod::Delete
+  assert_eq! \-> method_of (&Method::PATCH) \-> Some HttpMethod::Patch
+  assert! \-> (method_of $ &Method::HEAD).is_none ()
+
+test "a method that is not forwarded is the guest's 400, and leaves its audit line"
+  dir = (std::env::temp_dir ()).join "vgateway-proxy-{std::process::id ()}"
+  (std::fs::create_dir_all $ &dir).expect "scratch"
+  path = \name -> (dir.join name).to_string_lossy ().to_string ()
+  (std::fs::write (path "llm.token") "session-one\n").expect "token"
+  (std::fs::write (path "cred") "fake-credential\n").expect "credential"
+  gw = gateway (Settings {
+    slot = 4,
+    token_file = path "llm.token",
+    credential_file = path "cred",
+    upstream = "http://127.0.0.1:1".to_string (),
+    audit_log = path "a.jsonl",
+    budget = Budget {
+      requests = 0,
+      output_tokens = 0,
+    },
+  }) $ crate::redact::redactor ()
+  req = ((((Request::builder ()).method Method::HEAD).uri "/v1/models").header (header::AUTHORIZATION) "Bearer session-one").body (Body::empty ())
+  (parts, body) = (req.expect "a request").into_parts ()
+  got = (id_effect::testing::run_test $ answer gw parts body).into_result ()
+  | got is Ok resp = assert_eq! \-> resp.status () \-> StatusCode::BAD_REQUEST
+  | _              = panic! \-> "no answer"
+  log = (std::fs::read_to_string (path "a.jsonl")).expect "the audit log"
+  assert! \-> log.contains r#""status":400"# && log.contains r#""outcome":"upstream_error""#
+  (std::fs::remove_dir_all $ &dir).ok ()

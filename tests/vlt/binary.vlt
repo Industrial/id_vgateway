@@ -1,0 +1,69 @@
+-- The binary as a host runs it: `main`, `main_code`, `run_main` and the exit
+-- code. `serve` listens on an ephemeral loopback port (127.0.0.1:0) with
+-- scratch files, forwards nothing, and is stopped with SIGTERM, sent to that
+-- child alone, as systemd stops the unit.
+
+import std::process::{Command, Stdio}
+import std::time::Duration
+
+import id_effect::{Effect, Exit, Schedule, fail, succeed}
+
+const VGATEWAY : &str = env! \-> "CARGO_BIN_EXE_vgateway"
+
+-- SIGTERM is signal 15: bit 14 of a /proc signal mask.
+const SIGTERM_BIT : u64 = 16384
+
+const UNIT : () = ()
+
+-- Whether `pid` has a SIGTERM handler: SigCgt in /proc/<pid>/status.
+catches_sigterm : u32 -> bool
+catches_sigterm pid =
+  status = (std::fs::read_to_string $ format! \-> "/proc/{pid}/status").unwrap_or_default ()
+  mask   = (status.lines ()).find_map (\l -> l.strip_prefix "SigCgt:")
+  bits   = (mask.and_then (\m -> (u64::from_str_radix (m.trim ()) 16).ok ())).unwrap_or 0
+  (bits & SIGTERM_BIT) != 0
+
+-- Done once `pid` catches SIGTERM. Before that, a SIGTERM would end it
+-- without run_main's exit code, so the test waits for it.
+handler : u32 -> Effect () String
+handler pid =
+  | catches_sigterm pid = succeed UNIT
+  | _                   = fail $ "no SIGTERM handler yet".to_string ()
+
+test "--help prints the usage and exits 0"
+  out = ((Command::new VGATEWAY).arg "--help").output ().expect "vgateway runs"
+  assert_eq! \-> out.status.code () \-> Some 0
+  assert! \-> (String::from_utf8_lossy $ &out.stdout).starts_with "usage: vgateway"
+
+test "no command is a usage error: exit 1, the reason and the usage"
+  out = (Command::new VGATEWAY).output ().expect "vgateway runs"
+  assert_eq! \-> out.status.code () \-> Some 1
+  err = String::from_utf8_lossy $ &out.stderr
+  assert! \-> err.contains "no command (serve or check-config)"
+  assert! \-> err.contains "usage: vgateway"
+
+test "serve listens until SIGTERM, then exits 0"
+  dir = (std::env::temp_dir ()).join "vgateway-binary-{std::process::id ()}"
+  (std::fs::create_dir_all $ &dir).expect "scratch"
+  path = \name -> (dir.join name).to_string_lossy ().to_string ()
+  args = ["serve", "--listen", "127.0.0.1:0", "--slot", "9", "--session-token-file", &path "llm.token", "--credential-file", &path "cred", "--upstream", "http://127.0.0.1:1", "--audit-log", &path "a.jsonl"]
+  mut child = ((((Command::new VGATEWAY).args args).stdout (Stdio::null ())).stderr (Stdio::piped ())).spawn ().expect "vgateway starts"
+  pid       = child.id ()
+  schedule  = (Schedule::spaced $ Duration::from_millis 10).intersect (Schedule::recurs 1000)
+  ready     = (Effect::retry (move \-> handler pid) schedule).block_on ()
+  | !matches!(ready, Exit::Success(_)) =
+    _killed = child.kill ()
+    panic! \-> "vgateway never installed its SIGTERM handler"
+  sent = (((Command::new "kill").arg "-TERM").arg (pid.to_string ())).status ().expect "kill runs"
+  assert! \-> sent.success ()
+  out = child.wait_with_output ().expect "vgateway exits"
+  err = String::from_utf8_lossy $ &out.stderr
+  assert_eq! \-> out.status.code () \-> Some 0
+  assert! \-> err.contains "slot 9 listening on 127.0.0.1:"
+  assert! \-> err.contains "shutting down (Sigterm)"
+  (std::fs::remove_dir_all $ &dir).ok ()
+
+test "serve on an address that is not one exits 1 and binds nothing"
+  out = ((Command::new VGATEWAY).args (["serve", "--listen", "nowhere", "--slot", "9", "--session-token-file", "/nonexistent/t", "--credential-file", "/nonexistent/c", "--upstream", "http://127.0.0.1:1", "--audit-log", "/nonexistent/a"])).output ().expect "vgateway runs"
+  assert_eq! \-> out.status.code () \-> Some 1
+  assert! \-> (String::from_utf8_lossy $ &out.stderr).contains "--listen nowhere"

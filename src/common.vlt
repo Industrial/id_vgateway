@@ -15,3 +15,9 @@ pub lifted : given <A: Send + 'static> Result A GatewayError -> Effect A Gateway
 lifted r =
   | r is Ok a  = succeed a
   | r is Err e = fail e
+
+test "each error says its reason as it is"
+  assert_eq! \-> (GatewayError::Usage $ "u".to_string ()).to_string () \-> "u"
+  assert_eq! \-> (GatewayError::Config $ "c".to_string ()).to_string () \-> "c"
+  assert_eq! \-> (GatewayError::Upstream $ "x".to_string ()).to_string () \-> "x"
+  assert! \-> (id_effect::testing::run_test $ lifted (Ok 1 : Result i32 GatewayError)).into_result ().is_ok ()
