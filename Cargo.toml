@@ -26,14 +26,14 @@ build = "build.rs"
 
 [dependencies]
 # One id_effect version per build (types do not unify across versions): pinned exactly.
-id_effect = "=0.13.0"
-id_effect_cli = "=0.13.0"
+id_effect = "=0.14.0"
+id_effect_cli = "=0.14.0"
 # The server (axum under id_effect_axum: a request is a fiber, a disconnect
 # interrupts it; response bodies are id_effect streams).
-id_effect_axum = "=0.13.0"
+id_effect_axum = "=0.14.0"
 # The upstream client: reqwest (rustls) behind the HttpClient capability, with
 # response bodies read chunk by chunk.
-id_effect_platform = "=0.13.0"
+id_effect_platform = "=0.14.0"
 axum = "0.8.9"
 bytes = "1"
 # Request bodies are JSON: redaction re-serialises them only when it changed
