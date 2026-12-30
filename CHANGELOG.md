@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1
+
+### Fixes and other changes
+
+- chore(deps): bump 5 dependencies to their latest releases (#8) (920c1f9)
+- test: cover serve, check-config, the broken upstream and the binary; raise the coverage gate to 95 (#6) (f719d42)
+- ci: gate .vlt line coverage with id_vcov at the 84% baseline (#5) (ed5abb6)
+- docs: what check-config says about each credential (#4) (1a00b9d)
+
 ## 0.2.0
 
 - `--credential-file` may be Claude Code's login file: its `claudeAiOauth`
