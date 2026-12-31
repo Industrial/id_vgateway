@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3
+
+### Fixes and other changes
+
+- fix(deps): back to id_effect 0.13.0 (#13) (04dcc81)
+
 ## 0.2.2
 
 ### Fixes and other changes
