@@ -1,6 +1,6 @@
 [package]
 name = "id_vgateway"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 authors = ["Industrial"]
 description = "The host-side LLM gateway for agent microVMs: swaps a per-session bearer for the host's Anthropic credential, streams responses through, redacts secrets, enforces a session budget and writes an audit log; written in Voltaic on id_effect"
