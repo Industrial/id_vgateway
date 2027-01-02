@@ -54,8 +54,8 @@ tokio = { version = "1", features = ["net", "sync"] }
 # crates ship their generated Rust, so no voltaic binary or bootstrap is needed.
 # Pinned exactly (0.2.0 had silent miscompiles). Bump deliberately and re-run the tests.
 [build-dependencies]
-voltaic-driver = "=3.2.0"
-voltaic-diag = "=3.2.0"
+voltaic-driver = "=3.3.0"
+voltaic-diag = "=3.3.0"
 
 [lib]
 name = "id_vgateway"
