@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.7
+
+### Fixes and other changes
+
+- chore(deps): bump 3 dependencies to their latest releases (#25) (db05473)
+
 ## 0.2.6
 
 ### Fixes and other changes
